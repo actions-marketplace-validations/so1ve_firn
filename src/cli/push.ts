@@ -468,7 +468,7 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function filterReachableFromBuiltOutputs(
+export function filterReachableFromBuiltOutputs(
   closure: readonly NixPathInfo[],
   rootPaths: ReadonlySet<string>,
 ): NixPathInfo[] {

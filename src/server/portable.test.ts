@@ -9,7 +9,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import manifest from "../../package.json" with { type: "json" };
 import type { NixPathInfo } from "../cli/push.ts";
-import { groupByDependencyOrder } from "../cli/push.ts";
+import {
+  filterReachableFromBuiltOutputs,
+  groupByDependencyOrder,
+} from "../cli/push.ts";
 import { resolveEnvWithFiles, startNodeServer } from "../entry/node.ts";
 import { createWebApp } from "../entry/web.ts";
 import { MAIN_SCOPE, prScope } from "../shared/format.ts";
@@ -456,6 +459,7 @@ describe("portable Firn server & database adapters", () => {
       const [
         versionOut,
         helpOut,
+        pushHelpOut,
         prHelpOut,
         zshComp,
         compInstallDryRun,
@@ -464,6 +468,7 @@ describe("portable Firn server & database adapters", () => {
       ] = await Promise.all([
         execFileAsync(process.execPath, [CLI_ENTRY, "--version"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "--help"]),
+        execFileAsync(process.execPath, [CLI_ENTRY, "push", "--help"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "pr"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "completions", "zsh"]),
         execFileAsync(process.execPath, [
@@ -490,6 +495,7 @@ describe("portable Firn server & database adapters", () => {
       expect(helpOut.stdout).toContain("ADMINISTRATION");
       expect(helpOut.stdout).toContain("SERVER");
       expect(helpOut.stdout).toContain("FIRN_SERVER");
+      expect(pushHelpOut.stdout).toContain("--exclude-fods");
       expect(prHelpOut.stdout).toContain("ls");
       expect(prHelpOut.stdout).toContain("rm");
       expect(zshComp.stdout).toContain("#compdef firn");
@@ -1047,6 +1053,60 @@ describe("portable Firn server & database adapters", () => {
 
     expect(flatHashes[0]).toBe("1500".padStart(32, "0"));
     expect(flatHashes.at(-1)).toBe("1".padStart(32, "0"));
+  });
+
+  it("keeps runtime FOD dependencies while dropping unreferenced FODs and copied sources", () => {
+    const appHash = "1".padStart(32, "0");
+    const runtimeFodHash = "2".padStart(32, "0");
+    const buildFodHash = "3".padStart(32, "0");
+    const copiedSourceHash = "4".padStart(32, "0");
+
+    const app: NixPathInfo = {
+      path: `/nix/store/${appHash}-app`,
+      storeHash: appHash,
+      narSize: 100,
+      deriver: `${appHash}-app.drv`,
+      ca: null,
+      references: [`${runtimeFodHash}-runtime-fod`],
+      signatures: [],
+    };
+    const runtimeFod: NixPathInfo = {
+      path: `/nix/store/${runtimeFodHash}-runtime-fod`,
+      storeHash: runtimeFodHash,
+      narSize: 100,
+      deriver: `${runtimeFodHash}-runtime-fod.drv`,
+      ca: `fixed:r:sha256:${"a".repeat(64)}`,
+      references: [],
+      signatures: [],
+    };
+    const buildFod: NixPathInfo = {
+      path: `/nix/store/${buildFodHash}-npm-deps`,
+      storeHash: buildFodHash,
+      narSize: 100,
+      deriver: `${buildFodHash}-npm-deps.drv`,
+      ca: `fixed:r:sha256:${"b".repeat(64)}`,
+      references: [],
+      signatures: [],
+    };
+    const copiedSource: NixPathInfo = {
+      path: `/nix/store/${copiedSourceHash}-source`,
+      storeHash: copiedSourceHash,
+      narSize: 100,
+      deriver: null,
+      ca: null,
+      references: [],
+      signatures: [],
+    };
+
+    const filtered = filterReachableFromBuiltOutputs(
+      [app, runtimeFod, buildFod, copiedSource],
+      new Set([app.path, buildFod.path, copiedSource.path]),
+    );
+
+    expect(filtered.map((item) => item.path)).toEqual([
+      app.path,
+      runtimeFod.path,
+    ]);
   });
 
   it("skips no-op D1 writes for unchanged blobs, pr_scopes, gc_blocked, and non-expired PR eviction", async () => {

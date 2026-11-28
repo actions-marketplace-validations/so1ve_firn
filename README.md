@@ -314,8 +314,10 @@ nix build .#default --print-out-paths | firn push --stdin
 ```
 
 Use `--owner <name>` only if the same token is shared across multiple owners,
-`--jobs <n>` to control upload concurrency (default `4`), and
-`--include-upstream` to upload paths already signed by `cache.nixos.org-1:`.
+`--jobs <n>` to control upload concurrency (default `4`), `--include-upstream` to
+upload paths already signed by `cache.nixos.org-1:`, and `--exclude-fods` to
+skip unreferenced fixed-output derivations (FODs) and copied store sources
+(useful in `post-build-hook` pipelines).
 
 ## Remote Administration
 

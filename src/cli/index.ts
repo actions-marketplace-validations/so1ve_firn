@@ -168,6 +168,11 @@ cache.command("push [paths...]", {
       type: Boolean,
       description: "Upload paths even if signed by cache.nixos.org",
     },
+    excludeFods: {
+      type: Boolean,
+      description:
+        "Skip unreferenced fixed-output derivations (FODs) and copied store sources",
+    },
     skipSignedBy: {
       type: nonEmptyString,
       placeholder: "<prefix>",
@@ -203,6 +208,7 @@ cache.command("push [paths...]", {
     await runPush({
       ...ctx.flags,
       ...ctx.args,
+      excludeUnreferencedFods: ctx.flags.excludeFods,
       readStdin: ctx.terminal.readStdin,
       log: ctx.log,
     });
