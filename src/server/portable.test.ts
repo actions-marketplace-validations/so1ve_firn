@@ -1276,4 +1276,83 @@ describe("portable Firn server & database adapters", () => {
       db.close();
     }
   });
+
+  it("short-circuits evictStaleMainPaths when no store path is older than cutoff", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      await applyMigrations(db);
+
+      let allCalls = 0;
+      const trackedDb: typeof db = {
+        first: (...args) => db.first(...args),
+        async all(...args) {
+          allCalls += 1;
+
+          return db.all(...args);
+        },
+        run: (...args) => db.run(...args),
+        batch: (...args) => db.batch(...args),
+        close: () => db.close(),
+      };
+
+      const zeroHash =
+        "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+      const liveHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const staleHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+      await commitEntries(trackedDb, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"a".repeat(64)}`,
+          blobDigest: "1".repeat(64),
+          fileSize: 100,
+          storeHash: liveHash,
+          storePath: `/nix/store/${liveHash}-live`,
+          narHash: zeroHash,
+          narSize: 200,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "cache.local-1:sig",
+          now: 1000,
+        },
+      ]);
+
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      expect(allCalls).toBe(0);
+
+      await commitEntries(trackedDb, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"b".repeat(64)}`,
+          blobDigest: "2".repeat(64),
+          fileSize: 100,
+          storeHash: staleHash,
+          storePath: `/nix/store/${staleHash}-stale`,
+          narHash: zeroHash,
+          narSize: 200,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "cache.local-1:sig",
+          now: 200,
+        },
+      ]);
+
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(1);
+      expect(allCalls).toBe(1);
+      await expect(
+        getNarInfo(db, MAIN_SCOPE, liveHash),
+      ).resolves.not.toBeNull();
+      await expect(getNarInfo(db, MAIN_SCOPE, staleHash)).resolves.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
 });

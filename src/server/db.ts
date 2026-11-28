@@ -381,6 +381,14 @@ export async function evictStaleMainPaths(
   cutoffTs: number,
   dryRun: boolean,
 ): Promise<number> {
+  const hasStale = await db.first<{ found: number }>(
+    "SELECT 1 AS found FROM store_paths WHERE last_accessed_at < ?1 LIMIT 1",
+    [cutoffTs],
+  );
+  if (!hasStale) {
+    return 0;
+  }
+
   const rows = await db.all<{
     id: number;
     store_path: string;
