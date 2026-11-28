@@ -523,25 +523,6 @@ export class OciClient {
     return `sha256:${encodeHex(new Uint8Array(await crypto.subtle.digest("SHA-256", manifestBytes)))}`;
   }
 
-  public async uploadNarBlob(
-    repository: string,
-    pushToken: TokenProvider,
-    payload: Uint8Array,
-    blobDigestHex: string,
-  ): Promise<string> {
-    const lowerHex = blobDigestHex.toLowerCase();
-    const blobDigest = `sha256:${lowerHex}`;
-    await this.#ensureEmptyConfig(repository, pushToken);
-    await this.#putBlob(repository, pushToken, blobDigest, payload);
-
-    return this.#putManifest(
-      repository,
-      pushToken,
-      lowerHex,
-      payload.byteLength,
-    );
-  }
-
   async #flushPendingChunks(
     repository: string,
     pushToken: TokenProvider,

@@ -175,7 +175,10 @@ export const isRepoAllowed = (owner: LoadedOwner, repo: string): boolean =>
 export const isMainRef = (owner: LoadedOwner, refName: string): boolean =>
   owner.mainRefs.includes(refName);
 
-let cachedConfig: { key: string; promise: Promise<LoadedConfig> } | null = null;
+let cachedConfig: {
+  values: (string | number | undefined)[];
+  promise: Promise<LoadedConfig>;
+} | null = null;
 
 async function buildConfig(
   env: ServerRuntimeEnv,
@@ -286,21 +289,21 @@ export function loadConfig(
   options: LoadConfigOptions = {},
 ): Promise<LoadedConfig> {
   const defaultMax = options.defaultMaxGcSubrequests ?? 40;
-  const key = JSON.stringify([
+  const values: (string | number | undefined)[] = [
     defaultMax,
     ...CONFIG_ENV_KEYS.map((name) => env[name]),
-  ]);
-  if (cachedConfig?.key === key) {
+  ];
+  if (cachedConfig?.values.every((value, idx) => value === values[idx])) {
     return cachedConfig.promise;
   }
   const promise = buildConfig(env, defaultMax).catch((error: unknown) => {
-    if (cachedConfig?.key === key) {
+    if (cachedConfig?.promise === promise) {
       cachedConfig = null;
     }
 
     throw error;
   });
-  cachedConfig = { key, promise };
+  cachedConfig = { values, promise };
 
   return promise;
 }

@@ -67,10 +67,11 @@ async function main(): Promise<void> {
     server,
     owner: getInput("owner") || undefined,
     token: getInput("token") || undefined,
-    stdin: false,
-    includeUpstream: getInput("include-upstream").toLowerCase() === "true",
     excludeUnreferencedFods,
-    skipSignedBy: ["cache.nixos.org-1:"],
+    skipSignedBy:
+      getInput("include-upstream").toLowerCase() === "true"
+        ? []
+        : ["cache.nixos.org-1:"],
     jobs: Number.parseInt(getInput("jobs"), 10) || 4,
     zstdLevel: 3,
     paths: targetPaths,

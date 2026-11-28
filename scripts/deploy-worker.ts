@@ -7,18 +7,22 @@ import { parseArgs } from "node:util";
 import type { Unstable_RawConfig as RawConfig } from "wrangler";
 import { experimental_readRawConfig } from "wrangler";
 
-export interface DeployEnvOverrides {
-  FIRN_WORKER_NAME?: string;
-  FIRN_D1_DATABASE_NAME?: string;
-  FIRN_D1_DATABASE_ID?: string;
-  FIRN_CUSTOM_DOMAIN?: string;
-  FIRN_PUBLIC_BASE_URL?: string;
-  FIRN_OWNERS_JSON?: string;
-  FIRN_GITHUB_APP_ID?: string;
-  FIRN_GC_PR_TTL_DAYS?: string;
-  FIRN_GC_MAIN_LRU_DAYS?: string;
-  FIRN_GC_MAX_SUBREQUESTS?: string;
-}
+const DEPLOY_ENV_KEYS = [
+  "FIRN_WORKER_NAME",
+  "FIRN_D1_DATABASE_NAME",
+  "FIRN_D1_DATABASE_ID",
+  "FIRN_CUSTOM_DOMAIN",
+  "FIRN_PUBLIC_BASE_URL",
+  "FIRN_OWNERS_JSON",
+  "FIRN_GITHUB_APP_ID",
+  "FIRN_GC_PR_TTL_DAYS",
+  "FIRN_GC_MAIN_LRU_DAYS",
+  "FIRN_GC_MAX_SUBREQUESTS",
+] as const;
+
+export type DeployEnvOverrides = Partial<
+  Record<(typeof DEPLOY_ENV_KEYS)[number], string>
+>;
 
 const DEFAULT_OVERRIDE_FILES = [
   "wrangler.local.jsonc",
@@ -59,9 +63,28 @@ export function mergeWranglerConfig(
       : {}),
   };
 
-  if (base.d1_databases || override?.d1_databases) {
+  const workerName = env.FIRN_WORKER_NAME?.trim();
+  if (workerName) {
+    result.name = workerName;
+  }
+
+  const dbName = env.FIRN_D1_DATABASE_NAME?.trim();
+  const dbId = env.FIRN_D1_DATABASE_ID?.trim();
+  const d1Overrides = [
+    ...(override?.d1_databases ?? []),
+    ...(dbName || dbId
+      ? [
+          {
+            binding: "DB",
+            ...(dbName ? { database_name: dbName } : {}),
+            ...(dbId ? { database_id: dbId } : {}),
+          },
+        ]
+      : []),
+  ];
+  if (base.d1_databases || d1Overrides.length > 0) {
     const merged = (base.d1_databases ?? []).map((db) => ({ ...db }));
-    for (const item of override?.d1_databases ?? []) {
+    for (const item of d1Overrides) {
       const idx = merged.findIndex((db) => db.binding === item.binding);
       if (idx === -1) {
         merged.push({ ...item });
@@ -70,31 +93,6 @@ export function mergeWranglerConfig(
       }
     }
     result.d1_databases = merged;
-  }
-
-  const workerName = env.FIRN_WORKER_NAME?.trim();
-  if (workerName) {
-    result.name = workerName;
-  }
-
-  const dbName = env.FIRN_D1_DATABASE_NAME?.trim();
-  const dbId = env.FIRN_D1_DATABASE_ID?.trim();
-  if (dbName || dbId) {
-    const d1 = (result.d1_databases ?? []).map((db) => ({ ...db }));
-    const idx = d1.findIndex((db) => db.binding === "DB");
-    const target = idx === -1 ? { binding: "DB" } : { ...d1[idx] };
-    if (dbName) {
-      target.database_name = dbName;
-    }
-    if (dbId) {
-      target.database_id = dbId;
-    }
-    if (idx === -1) {
-      d1.push(target);
-    } else {
-      d1[idx] = target;
-    }
-    result.d1_databases = d1;
   }
 
   const domains = (env.FIRN_CUSTOM_DOMAIN ?? "")
@@ -199,19 +197,15 @@ function main(): void {
     throw new Error(`Override config not found: ${overrideArg}`);
   }
 
-  const envOverrides: DeployEnvOverrides = {
-    FIRN_WORKER_NAME: process.env.FIRN_WORKER_NAME,
-    FIRN_D1_DATABASE_NAME: process.env.FIRN_D1_DATABASE_NAME,
-    FIRN_D1_DATABASE_ID: process.env.FIRN_D1_DATABASE_ID,
-    FIRN_CUSTOM_DOMAIN: process.env.FIRN_CUSTOM_DOMAIN,
-    FIRN_PUBLIC_BASE_URL: process.env.FIRN_PUBLIC_BASE_URL,
-    FIRN_OWNERS_JSON: process.env.FIRN_OWNERS_JSON,
-    FIRN_GITHUB_APP_ID: process.env.FIRN_GITHUB_APP_ID,
-    FIRN_GC_PR_TTL_DAYS: process.env.FIRN_GC_PR_TTL_DAYS,
-    FIRN_GC_MAIN_LRU_DAYS: process.env.FIRN_GC_MAIN_LRU_DAYS,
-    FIRN_GC_MAX_SUBREQUESTS: process.env.FIRN_GC_MAX_SUBREQUESTS,
-  };
-  const hasEnv = Object.values(envOverrides).some((v) => Boolean(v?.trim()));
+  const envOverrides: DeployEnvOverrides = {};
+  let hasEnv = false;
+  for (const key of DEPLOY_ENV_KEYS) {
+    const value = process.env[key];
+    if (value?.trim()) {
+      envOverrides[key] = value;
+      hasEnv = true;
+    }
+  }
 
   let configPath = path.join(rootDir, "wrangler.jsonc");
   if (overridePath || hasEnv) {

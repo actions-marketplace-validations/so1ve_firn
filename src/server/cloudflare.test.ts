@@ -12,12 +12,12 @@ import worker from "../entry/cloudflare.ts";
 import { MAIN_SCOPE } from "../shared/format.ts";
 import {
   SigningKeyPair,
+  base64ToBytes,
   bytesToBase64,
   encodeHex,
   fingerprint,
   formatSha256NixBase32,
   unixNow,
-  verifySignature,
 } from "../shared/nix-format.ts";
 import { OciClient } from "../shared/oci.ts";
 import type {
@@ -56,6 +56,33 @@ interface MockStore {
 }
 
 const encoder = new TextEncoder();
+
+async function verifySignature(
+  publicKey: string,
+  fp: string,
+  signature: string,
+): Promise<boolean> {
+  const [trimmedKey, trimmedSig] = [publicKey.trim(), signature.trim()];
+  const [keySep, sigSep] = [trimmedKey.indexOf(":"), trimmedSig.indexOf(":")];
+  if (keySep === -1 || sigSep === -1) {
+    throw new Error("invalid Nix key or signature format");
+  }
+  if (trimmedKey.slice(0, keySep) !== trimmedSig.slice(0, sigSep)) {
+    return false;
+  }
+
+  const keyBytes = base64ToBytes(trimmedKey.slice(keySep + 1));
+  const sigBytes = base64ToBytes(trimmedSig.slice(sigSep + 1));
+  if (keyBytes.length !== 32 || sigBytes.length !== 64) {
+    return false;
+  }
+
+  const key = await crypto.subtle.importKey("raw", keyBytes, "Ed25519", false, [
+    "verify",
+  ]);
+
+  return crypto.subtle.verify("Ed25519", key, sigBytes, encoder.encode(fp));
+}
 
 const base64UrlEncode = (bytes: Uint8Array): string =>
   bytesToBase64(bytes)
@@ -948,22 +975,25 @@ describe("firn worker", () => {
       },
     );
 
+    async function* oneChunk(bytes: Uint8Array) {
+      yield bytes;
+    }
     const oci = new OciClient("https://ghcr.mock");
-    const first = await oci.uploadNarBlob(
+    const first = await oci.uploadNarStream(
       "so1ve/nur-packages-cache",
       "tok",
-      new Uint8Array([1, 2, 3]),
-      "a".repeat(64),
+      oneChunk(new Uint8Array([1, 2, 3])),
+      () => "a".repeat(64),
     );
-    const second = await oci.uploadNarBlob(
+    const second = await oci.uploadNarStream(
       "so1ve/nur-packages-cache",
       "tok",
-      new Uint8Array([4, 5, 6]),
-      "b".repeat(64),
+      oneChunk(new Uint8Array([4, 5, 6])),
+      () => "b".repeat(64),
     );
 
-    expect(first).toBe(`sha256:${"e".repeat(64)}`);
-    expect(second).toBe(`sha256:${"e".repeat(64)}`);
+    expect(first.manifestDigest).toBe(`sha256:${"e".repeat(64)}`);
+    expect(second.manifestDigest).toBe(`sha256:${"e".repeat(64)}`);
     expect(manifestAttempts).toBe(3);
     expect(emptyConfigHeads).toBe(1);
   });

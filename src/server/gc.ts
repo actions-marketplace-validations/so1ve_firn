@@ -63,19 +63,20 @@ async function acquireOwnerToken(
 > {
   const { githubPackagesToken, githubApp, githubApiUrl } = state.config;
   const cached = githubPackagesToken ?? state.tokens.get(owner.name);
-  const minNeeded = (cached ? 0 : 1) + extraBudget;
-  if (!canAccessOwner(state, owner) || !hasBudget(state, minNeeded)) {
-    return { status: "skip" };
-  }
   if (cached) {
-    return { status: "ok", token: cached };
+    return hasBudget(state, extraBudget)
+      ? { status: "ok", token: cached }
+      : { status: "skip" };
+  }
+  if (state.failedTokenOwners.has(owner.name)) {
+    return { status: "error" };
   }
   if (
     !githubApp ||
     owner.githubInstallationId === null ||
-    state.failedTokenOwners.has(owner.name)
+    !hasBudget(state, 1 + extraBudget)
   ) {
-    return { status: "error" };
+    return { status: "skip" };
   }
 
   try {
@@ -352,120 +353,118 @@ async function gcUnreferencedBlobs(
   }
 }
 
+async function sweepOwnerOrphans(
+  state: GcState,
+  owner: LoadedOwner,
+  orphanCutoff: number,
+): Promise<boolean> {
+  if (!canAccessOwner(state, owner)) {
+    return false;
+  }
+  const knownByPackage = await listKnownManifestsByPackage(
+    state.db,
+    owner.name,
+  );
+  if (knownByPackage.size === 0) {
+    return false;
+  }
+
+  const auth = await acquireOwnerToken(
+    state,
+    owner,
+    1 + DELETE_SUBREQUEST_RESERVE,
+  );
+  if (auth.status === "skip") {
+    return true;
+  }
+  if (auth.status === "error") {
+    state.report.blob_errors += 1;
+
+    return false;
+  }
+
+  const ghcrOwner = owner.name.toLowerCase();
+  for (const [pkg, knownManifests] of knownByPackage) {
+    const pkgClient = openGhcrPackage(
+      state.config.githubApiUrl,
+      ghcrOwner,
+      owner.ownerType,
+      auth.token,
+      pkg,
+    );
+    for (let page = 1; ;) {
+      if (!hasBudget(state, 1 + DELETE_SUBREQUEST_RESERVE)) {
+        return true;
+      }
+
+      let pageResult: Awaited<ReturnType<GhcrPackageClient["listPage"]>>;
+      try {
+        pageResult = await pkgClient.listPage(page);
+        state.subrequests += 1;
+      } catch (error) {
+        state.subrequests += 1;
+        const detail = errorMessage(error);
+        recordError(state, detail);
+        log.error("failed to list GHCR versions during orphan sweep", {
+          owner: owner.name,
+          package: pkg,
+          page,
+          error: detail,
+        });
+
+        break;
+      }
+
+      if (pageResult.notFound || pageResult.versions.length === 0) {
+        break;
+      }
+
+      const orphans: DeleteTarget[] = pageResult.versions
+        .filter(
+          (v) =>
+            !knownManifests.has(v.name) &&
+            isFirnNarVersion(v) &&
+            v.updatedAt !== null &&
+            v.updatedAt <= orphanCutoff,
+        )
+        .map((v) => ({ versionId: v.id, manifestDigest: v.name }));
+
+      const result = await deleteBatch(
+        state,
+        pkgClient,
+        owner.name,
+        pkg,
+        orphans,
+        true,
+      );
+      if (result.budgetExhausted) {
+        return true;
+      }
+      if (result.aborted || pageResult.versions.length < 100) {
+        break;
+      }
+      if (result.deleted === 0) {
+        page += 1;
+      }
+    }
+  }
+
+  return false;
+}
+
 async function sweepOrphanManifests(
   state: GcState,
   owners: readonly LoadedOwner[],
   orphanCutoff: number,
 ): Promise<void> {
-  let budgetExhausted = false;
-
   for (const owner of owners) {
-    if (!canAccessOwner(state, owner)) {
-      continue;
-    }
-    const knownByPackage = await listKnownManifestsByPackage(
-      state.db,
-      owner.name,
-    );
-    if (knownByPackage.size === 0) {
-      continue;
-    }
-
-    const auth = await acquireOwnerToken(
-      state,
-      owner,
-      1 + DELETE_SUBREQUEST_RESERVE,
-    );
-    if (auth.status === "skip") {
-      budgetExhausted = true;
-
-      break;
-    }
-    if (auth.status === "error") {
-      state.report.blob_errors += 1;
-
-      continue;
-    }
-
-    const ghcrOwner = owner.name.toLowerCase();
-    for (const [pkg, knownManifests] of knownByPackage) {
-      const pkgClient = openGhcrPackage(
-        state.config.githubApiUrl,
-        ghcrOwner,
-        owner.ownerType,
-        auth.token,
-        pkg,
-      );
-      for (let page = 1; ;) {
-        if (!hasBudget(state, 1 + DELETE_SUBREQUEST_RESERVE)) {
-          budgetExhausted = true;
-
-          break;
-        }
-
-        let pageResult: Awaited<ReturnType<GhcrPackageClient["listPage"]>>;
-        try {
-          pageResult = await pkgClient.listPage(page);
-          state.subrequests += 1;
-        } catch (error) {
-          state.subrequests += 1;
-          const detail = errorMessage(error);
-          recordError(state, detail);
-          log.error("failed to list GHCR versions during orphan sweep", {
-            owner: owner.name,
-            package: pkg,
-            page,
-            error: detail,
-          });
-
-          break;
-        }
-
-        if (pageResult.notFound || pageResult.versions.length === 0) {
-          break;
-        }
-
-        const orphans: DeleteTarget[] = pageResult.versions
-          .filter(
-            (v) =>
-              !knownManifests.has(v.name) &&
-              isFirnNarVersion(v) &&
-              v.updatedAt !== null &&
-              v.updatedAt <= orphanCutoff,
-          )
-          .map((v) => ({ versionId: v.id, manifestDigest: v.name }));
-
-        const result = await deleteBatch(
-          state,
-          pkgClient,
-          owner.name,
-          pkg,
-          orphans,
-          true,
-        );
-        budgetExhausted = result.budgetExhausted;
-        if (
-          budgetExhausted ||
-          result.aborted ||
-          pageResult.versions.length < 100
-        ) {
-          break;
-        }
-        if (result.deleted === 0) {
-          page += 1;
-        }
+    if (await sweepOwnerOrphans(state, owner, orphanCutoff)) {
+      if (state.report.blobs_skipped === 0) {
+        state.report.blobs_skipped += 1;
       }
-      if (budgetExhausted) {
-        break;
-      }
-    }
-    if (budgetExhausted) {
-      break;
-    }
-  }
 
-  if (budgetExhausted && state.report.blobs_skipped === 0) {
-    state.report.blobs_skipped += 1;
+      return;
+    }
   }
 }
 
@@ -503,7 +502,7 @@ export async function runGc(
   };
   const owners = [...config.ownersByName.values()];
 
-  if ((!config.githubApp && !config.githubPackagesToken) || dryRun) {
+  if (dryRun) {
     for (const owner of owners) {
       report.blobs_skipped += (
         await listUnreferencedBlobs(db, owner.name)

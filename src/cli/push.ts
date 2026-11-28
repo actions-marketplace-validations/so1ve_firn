@@ -1,7 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { Transform } from "node:stream";
 import { promisify } from "node:util";
 import { constants as zlibConstants, createZstdCompress } from "node:zlib";
 
@@ -33,8 +32,6 @@ export interface PushOptions {
   server: string;
   owner?: string;
   token?: string;
-  stdin: boolean;
-  includeUpstream: boolean;
   excludeUnreferencedFods?: boolean;
   skipSignedBy: string[];
   jobs: number;
@@ -108,23 +105,10 @@ export function parseNixPathInfoJson(raw: string): NixPathInfo[] {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
-async function readProcessStdin(): Promise<string> {
-  if (process.stdin.readableEnded) {
-    return "";
-  }
-  process.stdin.setEncoding("utf8");
-  let content = "";
-  for await (const chunk of process.stdin) {
-    content += String(chunk);
-  }
-
-  return content;
-}
-
 async function collectInputPaths(options: PushOptions): Promise<string[]> {
   const raw = [...options.paths];
-  if (options.stdin) {
-    const input = await (options.readStdin ?? readProcessStdin)();
+  if (options.readStdin) {
+    const input = await options.readStdin();
     for (const line of input.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed) {
@@ -363,24 +347,18 @@ async function uploadCompressedNar(
   let stderr = "";
   let childExited = false;
 
-  const narMeter = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      narHasher.update(chunk);
-      narSize += chunk.length;
-      callback(null, chunk);
-    },
-  });
-
   child.stderr.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
   });
-  child.stdout.on("error", (err) => narMeter.destroy(err));
-  narMeter.on("error", (err) => compressor.destroy(err));
+  child.stdout.on("data", (chunk: Buffer) => {
+    narHasher.update(chunk);
+    narSize += chunk.length;
+  });
+  child.stdout.on("error", (err) => compressor.destroy(err));
 
   const childDone = new Promise<void>((resolve, reject) => {
     child.on("error", (err) => {
       childExited = true;
-      narMeter.destroy(err);
       compressor.destroy(err);
       reject(err);
     });
@@ -401,7 +379,7 @@ async function uploadCompressedNar(
   });
   childDone.catch(() => {});
 
-  child.stdout.pipe(narMeter).pipe(compressor);
+  child.stdout.pipe(compressor);
 
   let fileSha256: Buffer | null = null;
   async function* compressedChunks(): AsyncGenerator<Uint8Array> {
@@ -435,7 +413,6 @@ async function uploadCompressedNar(
     };
   } catch (error) {
     compressor.destroy();
-    narMeter.destroy();
     child.stdout.destroy();
     if (!childExited) {
       child.kill();
@@ -523,13 +500,15 @@ export async function runPush(options: PushOptions): Promise<void> {
     : rawClosure;
   const skippedFods = rawClosure.length - closure.length;
 
-  const candidates = closure.filter(
-    (item) =>
-      options.includeUpstream ||
-      !item.signatures.some((sig) =>
-        options.skipSignedBy.some((prefix) => sig.startsWith(prefix)),
-      ),
-  );
+  const candidates =
+    options.skipSignedBy.length === 0
+      ? closure
+      : closure.filter(
+          (item) =>
+            !item.signatures.some((sig) =>
+              options.skipSignedBy.some((prefix) => sig.startsWith(prefix)),
+            ),
+        );
   const skippedUpstream = closure.length - candidates.length;
   const skipSummary = [
     skippedFods > 0 ? `fod-skipped=${skippedFods}` : "",

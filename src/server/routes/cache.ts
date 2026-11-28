@@ -169,10 +169,7 @@ export const handleMainCacheInfo = (): Response =>
   );
 
 export function handlePrCacheInfo(c: Context<AppBindings>): Response {
-  const owner = c.req.param("owner") ?? "";
-  if (!c.get("config").ownersByName.has(owner)) {
-    return c.text("unknown cache owner", 404);
-  }
+  parsePrParams(c, 404);
 
   return handleMainCacheInfo();
 }

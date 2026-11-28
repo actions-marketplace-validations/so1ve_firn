@@ -9,6 +9,7 @@ import {
 } from "../shared/nix-format.ts";
 import type { OciClient } from "../shared/oci.ts";
 import { OciHttpError } from "../shared/oci.ts";
+import { HttpError } from "./app.ts";
 import type {
   LoadedConfig,
   LoadedGitHubApp,
@@ -42,8 +43,6 @@ export interface GhcrPackageVersion {
 }
 
 export type GhcrPackageClient = ReturnType<typeof openGhcrPackage>;
-
-export class GhcrAuthUnavailableError extends Error {}
 
 export const extractBearerToken = (
   header: string | undefined | null,
@@ -340,12 +339,14 @@ export async function exchangeInstallationGhcrToken(
   scopeAction: "pull" | "pull,push",
 ): Promise<string> {
   if (!config.githubApp) {
-    throw new GhcrAuthUnavailableError(
+    throw new HttpError(
+      503,
       "GitHub App is not configured for GHCR token exchange",
     );
   }
   if (owner.githubInstallationId === null) {
-    throw new GhcrAuthUnavailableError(
+    throw new HttpError(
+      503,
       `owner '${owner.name}' has no github_installation_id configured`,
     );
   }
@@ -391,27 +392,19 @@ export async function acquirePullToken(
   }
 }
 
-async function classifyDelete(
-  response: Response,
+function classifyDeleteError(
+  status: number,
+  body: string,
   targetLabel: string,
-): Promise<{ outcome?: DeleteOutcome; body: string }> {
-  if (response.ok) {
-    return { outcome: { kind: "deleted" }, body: "" };
+): DeleteOutcome {
+  if (status === 404) {
+    return { kind: "not_found", reason: body };
   }
-  const body = await readBody(response);
-  if (response.status === 404) {
-    return { outcome: { kind: "not_found", reason: body }, body };
-  }
-  if (isDownloadThresholdRejection(response.status, body)) {
-    return { outcome: { kind: "blocked", reason: body }, body };
-  }
-  if (response.status === 400 && body.toLowerCase().includes("last version")) {
-    return { body };
+  if (isDownloadThresholdRejection(status, body)) {
+    return { kind: "blocked", reason: body };
   }
 
-  throw new Error(
-    `failed to delete ${targetLabel} (${response.status}): ${body}`,
-  );
+  throw new Error(`failed to delete ${targetLabel} (${status}): ${body}`);
 }
 
 export function openGhcrPackage(
@@ -513,16 +506,28 @@ export function openGhcrPackage(
       versionId: number,
       manifestDigest: string,
     ): Promise<{ outcome: DeleteOutcome; requestsUsed: number }> {
-      const first = await classifyDelete(
-        await githubApiRequest(
-          "DELETE",
-          `${packageUrl}/versions/${versionId}`,
-          token,
-        ),
-        `GHCR version ${versionId} (${manifestDigest}) for ${owner}/${pkg}`,
+      const first = await githubApiRequest(
+        "DELETE",
+        `${packageUrl}/versions/${versionId}`,
+        token,
       );
-      if (first.outcome) {
-        return { outcome: first.outcome, requestsUsed: 1 };
+      if (first.ok) {
+        return { outcome: { kind: "deleted" }, requestsUsed: 1 };
+      }
+
+      const firstBody = await readBody(first);
+      if (
+        first.status !== 400 ||
+        !firstBody.toLowerCase().includes("last version")
+      ) {
+        return {
+          outcome: classifyDeleteError(
+            first.status,
+            firstBody,
+            `GHCR version ${versionId} (${manifestDigest}) for ${owner}/${pkg}`,
+          ),
+          requestsUsed: 1,
+        };
       }
 
       log.info(
@@ -530,17 +535,18 @@ export function openGhcrPackage(
         { owner, package: pkg, manifest: manifestDigest },
       );
 
-      const pkgDelete = await classifyDelete(
-        await githubApiRequest("DELETE", packageUrl, token),
-        `GHCR package ${packageUrl}`,
-      );
-      if (!pkgDelete.outcome) {
-        throw new Error(
-          `failed to delete GHCR package ${packageUrl}: ${pkgDelete.body}`,
-        );
-      }
+      const pkgDelete = await githubApiRequest("DELETE", packageUrl, token);
 
-      return { outcome: pkgDelete.outcome, requestsUsed: 2 };
+      return {
+        outcome: pkgDelete.ok
+          ? { kind: "deleted" }
+          : classifyDeleteError(
+              pkgDelete.status,
+              await readBody(pkgDelete),
+              `GHCR package ${packageUrl}`,
+            ),
+        requestsUsed: 2,
+      };
     },
   };
 }

@@ -30,7 +30,6 @@ import {
 import type { CommitRecord } from "../db.ts";
 import { commitEntries, existingStoreHashes } from "../db.ts";
 import {
-  GhcrAuthUnavailableError,
   acquirePullToken,
   constantTimeTokenMatches,
   exchangeInstallationGhcrToken,
@@ -259,13 +258,7 @@ export async function handleUploadPlan(
       new OciClient(config.registryUrl),
       repo,
       "pull,push",
-    ).catch((error: unknown) => {
-      if (error instanceof GhcrAuthUnavailableError) {
-        throw new HttpError(503, error.message);
-      }
-
-      throw error;
-    });
+    );
   }
 
   log.info("planned cache upload", {

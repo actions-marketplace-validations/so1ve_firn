@@ -156,79 +156,78 @@ export async function commitEntries(
     return 0;
   }
 
-  const statements: SqlStatement[] = [];
+  const blobUpserts = new Map<string, SqlStatement>();
+  const pathUpserts: SqlStatement[] = [];
   const prUpserts = new Map<string, SqlStatement>();
 
   for (const r of records) {
-    statements.push(
-      {
-        sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-              ON CONFLICT(owner_id, ghcr_package, blob_digest) DO UPDATE SET
-                manifest_digest = excluded.manifest_digest,
-                file_size = excluded.file_size,
-                gc_blocked = 0,
-                gc_block_reason = NULL
-              WHERE manifest_digest != excluded.manifest_digest
-                 OR file_size != excluded.file_size
-                 OR gc_blocked != 0
-                 OR gc_block_reason IS NOT NULL`,
-        params: [
-          r.ownerId,
-          r.ghcrPackage,
-          r.manifestDigest,
-          r.blobDigest,
-          r.fileSize,
-          r.now,
-        ],
-      },
-      {
-        sql: `INSERT INTO store_paths (
-                scope, store_hash, store_path, nar_hash, nar_size,
-                file_hash, blob_id, deriver, references_json, signature,
-                created_at, last_accessed_at
-              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                (SELECT id FROM blobs WHERE owner_id = ?7 AND ghcr_package = ?8 AND blob_digest = ?9),
-                ?10, ?11, ?12, ?13, ?13
-              )
-              ON CONFLICT(scope, store_hash) DO UPDATE SET
-                store_path = excluded.store_path,
-                nar_hash = excluded.nar_hash,
-                nar_size = excluded.nar_size,
-                file_hash = excluded.file_hash,
-                blob_id = excluded.blob_id,
-                deriver = excluded.deriver,
-                references_json = excluded.references_json,
-                signature = excluded.signature,
-                last_accessed_at = excluded.last_accessed_at
-              WHERE store_path != excluded.store_path
-                 OR nar_hash != excluded.nar_hash
-                 OR nar_size != excluded.nar_size
-                 OR file_hash != excluded.file_hash
-                 OR blob_id != excluded.blob_id
-                 OR deriver IS NOT excluded.deriver
-                 OR references_json != excluded.references_json
-                 OR signature != excluded.signature
-                 OR last_accessed_at <= excluded.last_accessed_at - ?14`,
-        params: [
-          r.scope,
-          r.storeHash,
-          r.storePath,
-          r.narHash,
-          r.narSize,
-          r.fileHash,
-          r.ownerId,
-          r.ghcrPackage,
-          r.blobDigest,
-          r.deriver,
-          JSON.stringify(r.references),
-          r.signature,
-          r.now,
-          TOUCH_THROTTLE_SECONDS,
-        ],
-      },
-    );
+    blobUpserts.set(`${r.ownerId}\0${r.ghcrPackage}\0${r.blobDigest}`, {
+      sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(owner_id, ghcr_package, blob_digest) DO UPDATE SET
+              manifest_digest = excluded.manifest_digest,
+              file_size = excluded.file_size,
+              gc_blocked = 0,
+              gc_block_reason = NULL
+            WHERE manifest_digest != excluded.manifest_digest
+               OR file_size != excluded.file_size
+               OR gc_blocked != 0
+               OR gc_block_reason IS NOT NULL`,
+      params: [
+        r.ownerId,
+        r.ghcrPackage,
+        r.manifestDigest,
+        r.blobDigest,
+        r.fileSize,
+        r.now,
+      ],
+    });
+    pathUpserts.push({
+      sql: `INSERT INTO store_paths (
+              scope, store_hash, store_path, nar_hash, nar_size,
+              file_hash, blob_id, deriver, references_json, signature,
+              created_at, last_accessed_at
+            ) VALUES (
+              ?1, ?2, ?3, ?4, ?5, ?6,
+              (SELECT id FROM blobs WHERE owner_id = ?7 AND ghcr_package = ?8 AND blob_digest = ?9),
+              ?10, ?11, ?12, ?13, ?13
+            )
+            ON CONFLICT(scope, store_hash) DO UPDATE SET
+              store_path = excluded.store_path,
+              nar_hash = excluded.nar_hash,
+              nar_size = excluded.nar_size,
+              file_hash = excluded.file_hash,
+              blob_id = excluded.blob_id,
+              deriver = excluded.deriver,
+              references_json = excluded.references_json,
+              signature = excluded.signature,
+              last_accessed_at = excluded.last_accessed_at
+            WHERE store_path != excluded.store_path
+               OR nar_hash != excluded.nar_hash
+               OR nar_size != excluded.nar_size
+               OR file_hash != excluded.file_hash
+               OR blob_id != excluded.blob_id
+               OR deriver IS NOT excluded.deriver
+               OR references_json != excluded.references_json
+               OR signature != excluded.signature
+               OR last_accessed_at <= excluded.last_accessed_at - ?14`,
+      params: [
+        r.scope,
+        r.storeHash,
+        r.storePath,
+        r.narHash,
+        r.narSize,
+        r.fileHash,
+        r.ownerId,
+        r.ghcrPackage,
+        r.blobDigest,
+        r.deriver,
+        JSON.stringify(r.references),
+        r.signature,
+        r.now,
+        TOUCH_THROTTLE_SECONDS,
+      ],
+    });
 
     if (r.prInfo) {
       prUpserts.set(r.scope, {
@@ -242,8 +241,11 @@ export async function commitEntries(
     }
   }
 
-  statements.push(...prUpserts.values());
-  await db.batch(statements);
+  await db.batch([
+    ...blobUpserts.values(),
+    ...pathUpserts,
+    ...prUpserts.values(),
+  ]);
 
   return records.length;
 }

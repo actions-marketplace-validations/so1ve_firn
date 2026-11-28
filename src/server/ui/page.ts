@@ -43,14 +43,6 @@ const ghLink = (path: string, content: unknown, cls?: string) =>
       : ""
   } href="https://github.com/${path}" target="_blank" rel="noopener noreferrer">${content}</a>`;
 
-function narinfoHref(scope: string, storeHash: string): string {
-  const pr = parsePrScope(scope);
-
-  return pr
-    ? `/pr/${enc(pr.owner)}/${enc(pr.repo)}/${pr.number}/${storeHash}.narinfo`
-    : `/${storeHash}.narinfo`;
-}
-
 const renderSection = (
   id: string,
   title: string,
@@ -101,7 +93,9 @@ export function renderPathRows(
     ${paths.map((item) => {
       const parts = splitStorePath(item.store_path);
       const pr = parsePrScope(item.scope);
-      const href = narinfoHref(item.scope, parts.hash);
+      const href = pr
+        ? `/pr/${enc(pr.owner)}/${enc(pr.repo)}/${pr.number}/${parts.hash}.narinfo`
+        : `/${parts.hash}.narinfo`;
 
       return html`
         <tr>

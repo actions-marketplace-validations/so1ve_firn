@@ -206,10 +206,15 @@ cache.command("push [paths...]", {
   ],
   async run(ctx) {
     await runPush({
-      ...ctx.flags,
-      ...ctx.args,
+      server: ctx.flags.server,
+      owner: ctx.flags.owner,
+      token: ctx.flags.token,
+      skipSignedBy: ctx.flags.includeUpstream ? [] : ctx.flags.skipSignedBy,
       excludeUnreferencedFods: ctx.flags.excludeFods,
-      readStdin: ctx.terminal.readStdin,
+      jobs: ctx.flags.jobs,
+      zstdLevel: ctx.flags.zstdLevel,
+      paths: ctx.args.paths,
+      readStdin: ctx.flags.stdin ? ctx.terminal.readStdin : undefined,
       log: ctx.log,
     });
   },

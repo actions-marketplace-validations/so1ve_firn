@@ -258,30 +258,3 @@ export class SigningKeyPair {
     return `${this.name}:${bytesToBase64(sig)}`;
   }
 }
-
-export async function verifySignature(
-  publicKey: string,
-  fp: string,
-  signature: string,
-): Promise<boolean> {
-  const [trimmedKey, trimmedSig] = [publicKey.trim(), signature.trim()];
-  const [keySep, sigSep] = [trimmedKey.indexOf(":"), trimmedSig.indexOf(":")];
-  if (keySep === -1 || sigSep === -1) {
-    throw new Error("invalid Nix key or signature format");
-  }
-  if (trimmedKey.slice(0, keySep) !== trimmedSig.slice(0, sigSep)) {
-    return false;
-  }
-
-  const keyBytes = base64ToBytes(trimmedKey.slice(keySep + 1));
-  const sigBytes = base64ToBytes(trimmedSig.slice(sigSep + 1));
-  if (keyBytes.length !== 32 || sigBytes.length !== 64) {
-    return false;
-  }
-
-  const key = await crypto.subtle.importKey("raw", keyBytes, "Ed25519", false, [
-    "verify",
-  ]);
-
-  return crypto.subtle.verify("Ed25519", key, sigBytes, encoder.encode(fp));
-}

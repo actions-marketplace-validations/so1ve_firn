@@ -39,22 +39,31 @@ export function createWebApp(
   }> | null = null;
 
   function ensureInitialized() {
-    initialized ??= (async () => {
-      const libsqlUrl = env.LIBSQL_URL?.trim();
-      if (!libsqlUrl) {
-        throw new Error(
-          "LIBSQL_URL is required for the Web/serverless entry (e.g. libsql://<db>.turso.io)",
+    if (!initialized) {
+      const pending = (async () => {
+        const libsqlUrl = env.LIBSQL_URL?.trim();
+        if (!libsqlUrl) {
+          throw new Error(
+            "LIBSQL_URL is required for the Web/serverless entry (e.g. libsql://<db>.turso.io)",
+          );
+        }
+        const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
+        dbInstance = openLibsql(
+          libsqlUrl,
+          env.LIBSQL_AUTH_TOKEN?.trim(),
+          customFetch,
         );
-      }
-      const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
-      dbInstance = openLibsql(
-        libsqlUrl,
-        env.LIBSQL_AUTH_TOKEN?.trim(),
-        customFetch,
-      );
 
-      return { db: dbInstance, config };
-    })();
+        return { db: dbInstance, config };
+      })().catch((error: unknown) => {
+        if (initialized === pending) {
+          initialized = null;
+        }
+
+        throw error;
+      });
+      initialized = pending;
+    }
 
     return initialized;
   }
