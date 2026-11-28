@@ -48,6 +48,7 @@ describe("portable Firn server & database adapters", () => {
       "0001_init.sql",
       "0002_blob_version_id.sql",
       "0003_query_indexes.sql",
+      "0004_drop_redundant_indexes.sql",
     ]);
     expect(migrations.every((m) => m.statements.length > 0)).toBeTruthy();
   });
@@ -60,6 +61,14 @@ describe("portable Firn server & database adapters", () => {
 
       expect(firstRun).toEqual(loadMigrations().map((m) => m.name));
       expect(secondRun).toEqual([]);
+
+      const indexes = await db.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index'",
+      );
+      const indexNames = indexes.map((idx) => idx.name);
+
+      expect(indexNames).not.toContain("idx_store_paths_scope_hash");
+      expect(indexNames).not.toContain("idx_blobs_owner");
 
       const mainKey = await SigningKeyPair.generate("cache.local-1");
       const prKey = await SigningKeyPair.generate("cache.local-pr-1");
@@ -495,7 +504,7 @@ describe("portable Firn server & database adapters", () => {
         /^cache\.cli-test-1:/,
       );
       expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
-      expect(migrateOut.stdout).toContain("Applied 3 migration(s)");
+      expect(migrateOut.stdout).toContain("Applied 4 migration(s)");
 
       const runCliError = (
         args: string[],
