@@ -108,7 +108,7 @@ async function deleteVersion(
   pkg: string,
   target: DeleteTarget,
   justListed: boolean,
-): Promise<"deleted" | "handled" | "abort_package"> {
+): Promise<"deleted" | "blocked" | "error" | "abort_package"> {
   const { versionId, manifestDigest, blobId } = target;
   try {
     const { outcome, requestsUsed } = await pkgClient.deleteVersion(
@@ -165,7 +165,7 @@ async function deleteVersion(
       reason: outcome.reason,
     });
 
-    return "handled";
+    return "blocked";
   } catch (error) {
     state.subrequests += 1;
     const detail = errorMessage(error);
@@ -177,7 +177,7 @@ async function deleteVersion(
       error: detail,
     });
 
-    return "handled";
+    return "error";
   }
 }
 
@@ -188,13 +188,20 @@ async function deleteBatch(
   pkg: string,
   targets: readonly DeleteTarget[],
   justListed: boolean,
-): Promise<{ deleted: number; aborted: boolean; budgetExhausted: boolean }> {
+): Promise<{
+  deleted: number;
+  aborted: boolean;
+  budgetExhausted: boolean;
+  remaining: DeleteTarget[];
+}> {
   let deleted = 0;
+  const remaining: DeleteTarget[] = [];
   for (const [i, target] of targets.entries()) {
     if (!hasBudget(state, DELETE_SUBREQUEST_RESERVE)) {
       state.report.blobs_skipped += targets.length - i;
+      remaining.push(...targets.slice(i));
 
-      return { deleted, aborted: false, budgetExhausted: true };
+      return { deleted, aborted: false, budgetExhausted: true, remaining };
     }
     const res = await deleteVersion(
       state,
@@ -205,14 +212,18 @@ async function deleteBatch(
       justListed,
     );
     if (res === "abort_package") {
-      return { deleted, aborted: true, budgetExhausted: false };
+      remaining.push(...targets.slice(i));
+
+      return { deleted, aborted: true, budgetExhausted: false, remaining };
     }
     if (res === "deleted") {
       deleted += 1;
+    } else if (res === "error") {
+      remaining.push(target);
     }
   }
 
-  return { deleted, aborted: false, budgetExhausted: false };
+  return { deleted, aborted: false, budgetExhausted: false, remaining };
 }
 
 async function gcUnreferencedBlobs(
@@ -307,8 +318,6 @@ async function gcUnreferencedBlobs(
         continue;
       }
 
-      await cacheBlobVersionIds(state.db, owner.name, pkg, listed.versions);
-
       const resolvedTargets: DeleteTarget[] = [];
       for (const blob of unknownBlobs) {
         const versionId = listed.versions.get(blob.manifestDigest);
@@ -325,7 +334,7 @@ async function gcUnreferencedBlobs(
         }
       }
 
-      await deleteBatch(
+      const resolvedResult = await deleteBatch(
         state,
         pkgClient,
         owner.name,
@@ -333,6 +342,12 @@ async function gcUnreferencedBlobs(
         resolvedTargets,
         true,
       );
+      const toCache = resolvedResult.remaining
+        .filter(
+          (t): t is DeleteTarget & { blobId: number } => t.blobId !== undefined,
+        )
+        .map(({ blobId, versionId }) => ({ blobId, versionId }));
+      await cacheBlobVersionIds(state.db, toCache);
     }
   }
 }

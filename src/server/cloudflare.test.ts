@@ -1036,12 +1036,19 @@ describe("firn worker", () => {
       },
     );
 
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/paged" });
     const prJwt = await issueOidcJwt({
       repository: "so1ve/paged",
       ref: "refs/pull/12/merge",
       event_name: "pull_request",
     });
 
+    const { blobHex: liveBlobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/paged-cache",
+      "/nix/store/44444444444444444444444444444444-live",
+      "live-nar",
+    );
     await uploadAndCommit(
       prJwt,
       "so1ve/paged-cache",
@@ -1090,10 +1097,19 @@ describe("firn worker", () => {
 
     expect(versionsListCalls).toBe(1);
     expect(round2.blobs_deleted).toBe(2);
-    expect(round2.blobs_skipped).toBe(0);
+    // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
+    expect(round2.blobs_skipped).toBe(1);
     await expect(
       listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
     ).resolves.toEqual([]);
+
+    const liveBlobRow = await d1Adapter(env.DB).first<{
+      ghcr_version_id: number | null;
+    }>("SELECT ghcr_version_id FROM blobs WHERE blob_digest = ?1", [
+      liveBlobHex,
+    ]);
+
+    expect(liveBlobRow?.ghcr_version_id).toBeNull();
   });
 
   it("sweeps aged untracked nar-* GHCR orphans while protecting live, recent, and non-Firn versions", async () => {

@@ -24,6 +24,7 @@ import {
   openNodeSqlite,
 } from "./db/sqlite.ts";
 import {
+  TOUCH_THROTTLE_SECONDS,
   cacheBlobVersionIds,
   cacheStats,
   commitEntries,
@@ -150,13 +151,10 @@ describe("portable Firn server & database adapters", () => {
 
       expect(statusRes.status).toBe(200);
 
+      const cachedBlob = await db.first<{ id: number }>("SELECT id FROM blobs");
+
       await expect(
-        cacheBlobVersionIds(
-          db,
-          "so1ve",
-          "demo-cache",
-          new Map([[manifestDigest, 4242]]),
-        ),
+        cacheBlobVersionIds(db, [{ blobId: cachedBlob!.id, versionId: 4242 }]),
       ).resolves.toBe(1);
       await expect(
         deleteStorePaths(db, {
@@ -1141,6 +1139,56 @@ describe("portable Firn server & database adapters", () => {
 
       expect(batchResults.at(-1)).toEqual([1, 1, 1]);
 
+      // Re-committing an unchanged store path within TOUCH_THROTTLE_SECONDS skips store_paths write.
+      await commitEntries(trackedDb, [
+        {
+          ...baseRecord,
+          storeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first",
+          now: 1005,
+        },
+      ]);
+
+      expect(batchResults.at(-1)).toEqual([0, 0, 0]);
+
+      // Re-committing with changed metadata updates store_paths even within TOUCH_THROTTLE_SECONDS.
+      await commitEntries(trackedDb, [
+        {
+          ...baseRecord,
+          narSize: 4096,
+          storeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first",
+          now: 1005,
+        },
+      ]);
+
+      expect(batchResults.at(-1)).toEqual([0, 1, 0]);
+
+      // Re-committing after TOUCH_THROTTLE_SECONDS refreshes last_accessed_at.
+      await commitEntries(trackedDb, [
+        {
+          ...baseRecord,
+          narSize: 4096,
+          storeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first",
+          now: 1005 + TOUCH_THROTTLE_SECONDS,
+        },
+      ]);
+
+      expect(batchResults.at(-1)).toEqual([0, 1, 1]);
+
+      // cacheBlobVersionIds updates only when version changes.
+      await expect(
+        cacheBlobVersionIds(trackedDb, [
+          { blobId: blobRow!.id, versionId: 777 },
+        ]),
+      ).resolves.toBe(1);
+      await expect(
+        cacheBlobVersionIds(trackedDb, [
+          { blobId: blobRow!.id, versionId: 777 },
+        ]),
+      ).resolves.toBe(0);
+
       // evictExpiredPrScopes performs zero writes when nothing is expired.
       const writesBefore = writeCalls;
 
@@ -1150,18 +1198,20 @@ describe("portable Firn server & database adapters", () => {
       expect(writeCalls).toBe(writesBefore);
 
       // Dry-run and actual eviction on expired PR scope.
-      await expect(evictExpiredPrScopes(trackedDb, 2000, true)).resolves.toBe(
-        3,
-      );
+      const expiredCutoff = 2000 + TOUCH_THROTTLE_SECONDS;
+
+      await expect(
+        evictExpiredPrScopes(trackedDb, expiredCutoff, true),
+      ).resolves.toBe(3);
       expect(writeCalls).toBe(writesBefore);
 
-      await expect(evictExpiredPrScopes(trackedDb, 2000, false)).resolves.toBe(
-        3,
-      );
+      await expect(
+        evictExpiredPrScopes(trackedDb, expiredCutoff, false),
+      ).resolves.toBe(3);
       expect(writeCalls).toBe(writesBefore + 1);
-      await expect(evictExpiredPrScopes(trackedDb, 2000, false)).resolves.toBe(
-        0,
-      );
+      await expect(
+        evictExpiredPrScopes(trackedDb, expiredCutoff, false),
+      ).resolves.toBe(0);
     } finally {
       db.close();
     }

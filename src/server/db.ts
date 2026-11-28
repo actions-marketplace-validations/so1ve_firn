@@ -201,7 +201,16 @@ export async function commitEntries(
                 deriver = excluded.deriver,
                 references_json = excluded.references_json,
                 signature = excluded.signature,
-                last_accessed_at = excluded.last_accessed_at`,
+                last_accessed_at = excluded.last_accessed_at
+              WHERE store_path != excluded.store_path
+                 OR nar_hash != excluded.nar_hash
+                 OR nar_size != excluded.nar_size
+                 OR file_hash != excluded.file_hash
+                 OR blob_id != excluded.blob_id
+                 OR deriver IS NOT excluded.deriver
+                 OR references_json != excluded.references_json
+                 OR signature != excluded.signature
+                 OR last_accessed_at <= excluded.last_accessed_at - ?14`,
         params: [
           r.scope,
           r.storeHash,
@@ -216,6 +225,7 @@ export async function commitEntries(
           JSON.stringify(r.references),
           r.signature,
           r.now,
+          TOUCH_THROTTLE_SECONDS,
         ],
       },
     );
@@ -454,36 +464,26 @@ export async function listKnownManifestsByPackage(
 
 export async function cacheBlobVersionIds(
   db: SqlDatabase,
-  ownerId: string,
-  ghcrPackage: string,
-  versions: ReadonlyMap<string, number>,
+  entries: readonly { blobId: number; versionId: number }[],
 ): Promise<number> {
-  if (versions.size === 0) {
+  if (entries.length === 0) {
     return 0;
   }
 
-  const rows = await db.all<{ id: number; manifest_digest: string }>(
-    `SELECT id, manifest_digest FROM blobs
-     WHERE owner_id = ?1 AND ghcr_package = ?2 AND ghcr_version_id IS NULL`,
-    [ownerId, ghcrPackage],
-  );
+  const statements: SqlStatement[] = entries.map(({ blobId, versionId }) => ({
+    sql: "UPDATE blobs SET ghcr_version_id = ?1 WHERE id = ?2 AND ghcr_version_id IS NOT ?1",
+    params: [versionId, blobId],
+  }));
 
-  const statements: SqlStatement[] = [];
-  for (const row of rows) {
-    const versionId = versions.get(row.manifest_digest);
-    if (versionId !== undefined) {
-      statements.push({
-        sql: "UPDATE blobs SET ghcr_version_id = ?1 WHERE id = ?2",
-        params: [versionId, row.id],
-      });
+  let updated = 0;
+  for (const chunk of chunks(statements)) {
+    const results = await db.batch(chunk);
+    for (const res of results) {
+      updated += res.changes;
     }
   }
 
-  for (const chunk of chunks(statements)) {
-    await db.batch(chunk);
-  }
-
-  return statements.length;
+  return updated;
 }
 
 export async function deleteBlobIfUnreferenced(
