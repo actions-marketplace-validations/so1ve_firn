@@ -11,7 +11,7 @@ import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
 import { applyMigrations, openNodeSqlite } from "../server/db/sqlite.ts";
 import type { CloseableSqlDatabase } from "../server/db.ts";
-import { runGc } from "../server/gc.ts";
+import { SCHEDULED_MAINTENANCE_INTERVAL_SECONDS, runGc } from "../server/gc.ts";
 import { log } from "../server/log.ts";
 import { errorMessage } from "../shared/format.ts";
 
@@ -135,7 +135,9 @@ export async function startNodeServer(
         return;
       }
       gcInFlight = true;
-      void runGc(db, config, false)
+      void runGc(db, config, false, {
+        maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
+      })
         .catch((error: unknown) => {
           log.error("scheduled GC failed", {
             error: errorMessage(error),

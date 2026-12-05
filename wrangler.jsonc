@@ -17,7 +17,7 @@
     }
   },
   "triggers": {
-    "crons": ["0 * * * *"]
+    "crons": ["*/30 * * * *"]
   },
   "assets": {
     "directory": "./public"

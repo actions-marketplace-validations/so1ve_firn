@@ -37,6 +37,12 @@ describe("deploy-worker config merge", () => {
     expect(merged.name).toBe("my-firn");
     expect(merged.keep_vars).toBeTruthy();
     expect(merged.triggers).toEqual(base.triggers);
+
+    const withCron = mergeWranglerConfig(base, null, {
+      FIRN_GC_CRON: "0 0,12 * * *",
+    });
+
+    expect(withCron.triggers).toEqual({ crons: ["0 0,12 * * *"] });
     expect(merged.assets).toEqual(base.assets);
     expect(merged.d1_databases).toEqual([
       {

@@ -48,9 +48,14 @@ export function d1Adapter(db: D1Queryable): SqlDatabase {
       prepare(sql, params).first<T>(),
     all: async <T>(sql: string, params?: readonly SqlParam[]): Promise<T[]> =>
       (await prepare(sql, params).all<T>()).results,
-    run: async (sql: string, params?: readonly SqlParam[]) => ({
-      changes: (await prepare(sql, params).run()).meta.changes ?? 0,
-    }),
+    run: async (sql: string, params?: readonly SqlParam[]) => {
+      const res = await prepare(sql, params).run();
+
+      return {
+        changes:
+          res.results.length > 0 ? res.results.length : (res.meta.changes ?? 0),
+      };
+    },
     async batch(statements: readonly SqlStatement[]) {
       if (statements.length === 0) {
         return [];
@@ -59,7 +64,10 @@ export function d1Adapter(db: D1Queryable): SqlDatabase {
         statements.map((s) => prepare(s.sql, s.params)),
       );
 
-      return results.map((res) => ({ changes: res.meta.changes ?? 0 }));
+      return results.map((res) => ({
+        changes:
+          res.results.length > 0 ? res.results.length : (res.meta.changes ?? 0),
+      }));
     },
   };
 }
@@ -110,6 +118,11 @@ export interface CacheStats {
   mainPaths: number;
   prPaths: number;
   activePrs: number;
+}
+
+export interface GcScheduleState {
+  lastMainLruAt: number;
+  lastOrphanSweepAt: number;
 }
 
 function chunks<T>(items: readonly T[], size = SQL_BIND_CHUNK): T[][] {
@@ -323,7 +336,7 @@ export async function deletePrScope(
 ): Promise<number> {
   const [pathsRes] = await db.batch([
     {
-      sql: "DELETE FROM store_paths WHERE scope = ?1",
+      sql: "DELETE FROM store_paths WHERE scope = ?1 RETURNING 1",
       params: [prScope(ownerId, repo, prNumber)],
     },
     {
@@ -363,7 +376,7 @@ export async function evictExpiredPrScopes(
   }
 
   const statements: SqlStatement[] = chunks(scopes).map((chunk) => ({
-    sql: `DELETE FROM store_paths WHERE scope IN (${placeholders(chunk.length)})`,
+    sql: `DELETE FROM store_paths WHERE scope IN (${placeholders(chunk.length)}) RETURNING 1`,
     params: chunk,
   }));
   statements.push({
@@ -384,7 +397,7 @@ export async function evictStaleMainPaths(
   dryRun: boolean,
 ): Promise<number> {
   const hasStale = await db.first<{ found: number }>(
-    "SELECT 1 AS found FROM store_paths WHERE last_accessed_at < ?1 LIMIT 1",
+    "SELECT 1 AS found FROM store_paths WHERE scope = 'main' AND last_accessed_at < ?1 LIMIT 1",
     [cutoffTs],
   );
   if (!hasStale) {
@@ -408,36 +421,71 @@ export async function evictStaleMainPaths(
   }));
 
   const byBasename = new Map(nodes.map((node, i) => [node.basename, i]));
-  const live = new Uint8Array(nodes.length);
-  const queue: number[] = [];
-
+  const liveRoots: number[] = [];
   for (const [i, node] of nodes.entries()) {
     if (node.lastAccessedAt >= cutoffTs) {
-      live[i] = 1;
-      queue.push(i);
+      liveRoots.push(i);
     }
   }
-  for (const idx of queue) {
-    for (const ref of nodes[idx].references) {
-      const depIdx = byBasename.get(ref);
-      if (depIdx !== undefined && live[depIdx] === 0) {
-        live[depIdx] = 1;
-        queue.push(depIdx);
+  liveRoots.sort((a, b) => nodes[b].lastAccessedAt - nodes[a].lastAccessedAt);
+
+  const effectiveTs = new Float64Array(nodes.length);
+  const visited = new Uint8Array(nodes.length);
+  const queue: number[] = [];
+
+  for (const rootIdx of liveRoots) {
+    if (visited[rootIdx] === 1) {
+      continue;
+    }
+    const rootTs = nodes[rootIdx].lastAccessedAt;
+    visited[rootIdx] = 1;
+    effectiveTs[rootIdx] = rootTs;
+    queue.length = 0;
+    queue.push(rootIdx);
+
+    for (const idx of queue) {
+      for (const ref of nodes[idx].references) {
+        const depIdx = byBasename.get(ref);
+        if (depIdx !== undefined && visited[depIdx] === 0) {
+          visited[depIdx] = 1;
+          effectiveTs[depIdx] = rootTs;
+          queue.push(depIdx);
+        }
       }
     }
   }
 
-  const victimIds = nodes.filter((_, i) => live[i] === 0).map((n) => n.id);
-  if (dryRun || victimIds.length === 0) {
+  const victimIds: number[] = [];
+  const refreshed: { id: number; lastAccessedAt: number }[] = [];
+  for (const [i, node] of nodes.entries()) {
+    if (visited[i] === 0) {
+      victimIds.push(node.id);
+    } else if (
+      node.lastAccessedAt < cutoffTs &&
+      effectiveTs[i] > node.lastAccessedAt
+    ) {
+      refreshed.push({ id: node.id, lastAccessedAt: effectiveTs[i] });
+    }
+  }
+
+  if (dryRun || (victimIds.length === 0 && refreshed.length === 0)) {
     return victimIds.length;
   }
 
-  await db.batch(
-    chunks(victimIds).map((chunk) => ({
+  const statements: SqlStatement[] = [
+    ...chunks(victimIds).map((chunk) => ({
       sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)})`,
       params: chunk,
     })),
-  );
+    ...refreshed.map(({ id, lastAccessedAt }) => ({
+      sql: "UPDATE store_paths SET last_accessed_at = ?1 WHERE id = ?2 AND last_accessed_at < ?1",
+      params: [lastAccessedAt, id],
+    })),
+  ];
+
+  for (const batch of chunks(statements)) {
+    await db.batch(batch);
+  }
 
   return victimIds.length;
 }
@@ -445,30 +493,95 @@ export async function evictStaleMainPaths(
 export const listUnreferencedBlobs = (
   db: SqlDatabase,
   ownerId: string,
+  limit?: number,
 ): Promise<BlobRecord[]> =>
   db.all<BlobRecord>(
     `SELECT ${BLOB_SELECT}
      FROM blobs b
      WHERE b.owner_id = ?1
-       AND b.gc_blocked = 0
-       AND NOT EXISTS (SELECT 1 FROM store_paths sp WHERE sp.blob_id = b.id)`,
-    [ownerId],
+       AND b.ref_count = 0
+       AND b.gc_blocked = 0${limit === undefined ? "" : "\n     LIMIT ?2"}`,
+    limit === undefined ? [ownerId] : [ownerId, limit],
   );
 
-export async function listKnownManifestsByPackage(
+export async function listOwnerPackages(
   db: SqlDatabase,
   ownerId: string,
-): Promise<Map<string, Set<string>>> {
-  const rows = await db.all<{ ghcr_package: string; manifest_digest: string }>(
-    "SELECT ghcr_package, manifest_digest FROM blobs WHERE owner_id = ?1 ORDER BY ghcr_package",
+): Promise<string[]> {
+  const rows = await db.all<{ ghcr_package: string }>(
+    `WITH RECURSIVE pkgs(pkg) AS (
+       SELECT MIN(ghcr_package) FROM blobs WHERE owner_id = ?1
+       UNION ALL
+       SELECT (
+         SELECT MIN(ghcr_package) FROM blobs
+         WHERE owner_id = ?1 AND ghcr_package > pkgs.pkg
+       )
+       FROM pkgs
+       WHERE pkgs.pkg IS NOT NULL
+     )
+     SELECT pkg AS ghcr_package FROM pkgs WHERE pkg IS NOT NULL`,
     [ownerId],
   );
 
-  return new Map(
-    [...Map.groupBy(rows, (r) => r.ghcr_package)].map(([pkg, items]) => [
-      pkg,
-      new Set(items.map((r) => r.manifest_digest)),
-    ]),
+  return rows.map((row) => row.ghcr_package);
+}
+
+export async function existingManifestDigests(
+  db: SqlDatabase,
+  ownerId: string,
+  ghcrPackage: string,
+  digests: readonly string[],
+): Promise<Set<string>> {
+  const present = new Set<string>();
+  for (const chunk of chunks(digests)) {
+    const rows = await db.all<{ manifest_digest: string }>(
+      `SELECT manifest_digest FROM blobs
+       WHERE owner_id = ?1 AND ghcr_package = ?2
+         AND manifest_digest IN (${placeholders(chunk.length, 3)})`,
+      [ownerId, ghcrPackage, ...chunk],
+    );
+    for (const row of rows) {
+      present.add(row.manifest_digest);
+    }
+  }
+
+  return present;
+}
+
+export async function getGcScheduleState(
+  db: SqlDatabase,
+): Promise<GcScheduleState> {
+  const row = await db.first<GcScheduleState>(
+    `SELECT last_main_lru_at AS lastMainLruAt,
+            last_orphan_sweep_at AS lastOrphanSweepAt
+     FROM cache_stats
+     WHERE id = 1`,
+  );
+
+  return row ?? { lastMainLruAt: 0, lastOrphanSweepAt: 0 };
+}
+
+export async function recordGcScheduleState(
+  db: SqlDatabase,
+  updates: Partial<GcScheduleState>,
+): Promise<void> {
+  const sets: string[] = [];
+  const params: SqlParam[] = [];
+  if (updates.lastMainLruAt !== undefined) {
+    params.push(updates.lastMainLruAt);
+    sets.push(`last_main_lru_at = ?${params.length}`);
+  }
+  if (updates.lastOrphanSweepAt !== undefined) {
+    params.push(updates.lastOrphanSweepAt);
+    sets.push(`last_orphan_sweep_at = ?${params.length}`);
+  }
+  if (sets.length === 0) {
+    return;
+  }
+
+  await db.run(
+    `UPDATE cache_stats SET ${sets.join(", ")} WHERE id = 1`,
+    params,
   );
 }
 
@@ -502,7 +615,9 @@ export async function deleteBlobIfUnreferenced(
 ): Promise<boolean> {
   const result = await db.run(
     `DELETE FROM blobs
-     WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = ?1)`,
+     WHERE id = ?1
+       AND ref_count = 0
+       AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = ?1)`,
     [blobId],
   );
 
@@ -524,9 +639,11 @@ export async function markBlobGcBlocked(
 export async function cacheStats(db: SqlDatabase): Promise<CacheStats> {
   const row = await db.first<CacheStats>(
     `SELECT
-       (SELECT COUNT(*) FROM store_paths WHERE scope = 'main') AS mainPaths,
-       (SELECT COUNT(*) FROM store_paths WHERE scope != 'main') AS prPaths,
-       (SELECT COUNT(*) FROM pr_scopes) AS activePrs`,
+       cs.main_paths AS mainPaths,
+       cs.pr_paths AS prPaths,
+       (SELECT COUNT(*) FROM pr_scopes) AS activePrs
+     FROM cache_stats cs
+     WHERE cs.id = 1`,
   );
 
   return row ?? { mainPaths: 0, prPaths: 0, activePrs: 0 };
@@ -541,7 +658,7 @@ export async function listOwnerSummaries(
     return [];
   }
 
-  const [prRows, blobRows, blockedRows] = await Promise.all([
+  const [prRows, statRows, unrefRows, blockedRows] = await Promise.all([
     db.all<{ owner_id: string; count: number }>(
       "SELECT owner_id, COUNT(*) AS count FROM pr_scopes GROUP BY owner_id",
     ),
@@ -549,19 +666,12 @@ export async function listOwnerSummaries(
       owner_id: string;
       total_blobs: number;
       total_bytes: number;
-      unreferenced_blobs: number;
-    }>(
-      `SELECT
-         b.owner_id,
-         COUNT(*) AS total_blobs,
-         COALESCE(SUM(b.file_size), 0) AS total_bytes,
-         COALESCE(SUM(CASE
-           WHEN b.gc_blocked = 0
-             AND NOT EXISTS (SELECT 1 FROM store_paths sp WHERE sp.blob_id = b.id)
-           THEN 1 ELSE 0
-         END), 0) AS unreferenced_blobs
-       FROM blobs b
-       GROUP BY b.owner_id`,
+    }>("SELECT owner_id, total_blobs, total_bytes FROM owner_stats"),
+    db.all<{ owner_id: string; count: number }>(
+      `SELECT owner_id, COUNT(*) AS count
+       FROM blobs
+       WHERE ref_count = 0 AND gc_blocked = 0
+       GROUP BY owner_id`,
     ),
     db.all<BlockedBlob & { owner_id: string }>(
       `SELECT owner_id, ghcr_package, manifest_digest, COALESCE(gc_block_reason, '') AS reason
@@ -571,11 +681,12 @@ export async function listOwnerSummaries(
   ]);
 
   const prsByOwner = new Map(prRows.map((r) => [r.owner_id, r.count]));
-  const blobsByOwner = new Map(blobRows.map((r) => [r.owner_id, r]));
+  const statsByOwner = new Map(statRows.map((r) => [r.owner_id, r]));
+  const unrefByOwner = new Map(unrefRows.map((r) => [r.owner_id, r.count]));
   const blockedByOwner = Map.groupBy(blockedRows, (r) => r.owner_id);
 
   return sorted.map((owner) => {
-    const totals = blobsByOwner.get(owner.name);
+    const totals = statsByOwner.get(owner.name);
 
     return {
       name: owner.name,
@@ -583,7 +694,7 @@ export async function listOwnerSummaries(
       active_prs: prsByOwner.get(owner.name) ?? 0,
       total_blobs: totals?.total_blobs ?? 0,
       total_bytes: totals?.total_bytes ?? 0,
-      unreferenced_blobs: totals?.unreferenced_blobs ?? 0,
+      unreferenced_blobs: unrefByOwner.get(owner.name) ?? 0,
       blocked_blobs: (blockedByOwner.get(owner.name) ?? []).map(
         ({ owner_id: _, ...blob }) => blob,
       ),
@@ -654,7 +765,8 @@ export async function deleteStorePaths(
     ["store_path LIKE ?", filters.query ? `%${filters.query}%` : null],
   ]);
 
-  return (await db.run(`DELETE FROM store_paths ${where}`, params)).changes;
+  return (await db.run(`DELETE FROM store_paths ${where} RETURNING 1`, params))
+    .changes;
 }
 
 export async function listPrScopes(

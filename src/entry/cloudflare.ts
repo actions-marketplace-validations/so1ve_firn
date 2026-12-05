@@ -2,7 +2,7 @@ import { createApp } from "../server/app.ts";
 import type { ServerRuntimeEnv } from "../server/config.ts";
 import { loadConfig } from "../server/config.ts";
 import { d1Adapter } from "../server/db.ts";
-import { runGc } from "../server/gc.ts";
+import { SCHEDULED_MAINTENANCE_INTERVAL_SECONDS, runGc } from "../server/gc.ts";
 
 export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
   DB: D1Database;
@@ -33,7 +33,9 @@ export default {
   ): void {
     ctx.waitUntil(
       loadConfig(env, { defaultMaxGcSubrequests: 40 }).then((config) =>
-        runGc(d1Adapter(env.DB), config, false),
+        runGc(d1Adapter(env.DB), config, false, {
+          maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
+        }),
       ),
     );
   },

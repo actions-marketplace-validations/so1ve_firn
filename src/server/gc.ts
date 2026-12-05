@@ -2,15 +2,18 @@ import { errorMessage } from "../shared/format.ts";
 import { unixNow } from "../shared/nix-format.ts";
 import type { GcReport } from "../shared/protocol.ts";
 import type { LoadedConfig, LoadedOwner } from "./config.ts";
-import type { SqlDatabase } from "./db.ts";
+import type { GcScheduleState, SqlDatabase } from "./db.ts";
 import {
   cacheBlobVersionIds,
   deleteBlobIfUnreferenced,
   evictExpiredPrScopes,
   evictStaleMainPaths,
-  listKnownManifestsByPackage,
+  existingManifestDigests,
+  getGcScheduleState,
+  listOwnerPackages,
   listUnreferencedBlobs,
   markBlobGcBlocked,
+  recordGcScheduleState,
 } from "./db.ts";
 import type { GhcrPackageClient, GhcrPackageVersion } from "./github.ts";
 import { mintInstallationToken, openGhcrPackage } from "./github.ts";
@@ -19,6 +22,17 @@ import { log } from "./log.ts";
 const SECONDS_PER_DAY = 86_400;
 const ORPHAN_GRACE_SECONDS = 3600;
 const DELETE_SUBREQUEST_RESERVE = 2;
+const UNREFERENCED_BLOB_BATCH_FLOOR = 100;
+
+export const SCHEDULED_MAINTENANCE_INTERVAL_SECONDS = SECONDS_PER_DAY;
+
+export interface RunGcOptions {
+  /**
+   * Minimum seconds between scheduled main-LRU eviction and GHCR orphan sweeps.
+   * Omit (or pass 0) to run all maintenance phases immediately.
+   */
+  maintenanceIntervalSeconds?: number;
+}
 
 const isFirnNarVersion = (version: GhcrPackageVersion): boolean =>
   version.tags.length > 0 &&
@@ -231,10 +245,24 @@ async function gcUnreferencedBlobs(
   state: GcState,
   owners: readonly LoadedOwner[],
 ): Promise<void> {
+  const batchLimit = Math.max(
+    UNREFERENCED_BLOB_BATCH_FLOOR,
+    state.config.gc.maxSubrequests,
+  );
+
   for (const owner of owners) {
-    const unreferenced = await listUnreferencedBlobs(state.db, owner.name);
-    if (unreferenced.length === 0) {
+    const fetched = await listUnreferencedBlobs(
+      state.db,
+      owner.name,
+      batchLimit + 1,
+    );
+    if (fetched.length === 0) {
       continue;
+    }
+    const hasMore = fetched.length > batchLimit;
+    const unreferenced = hasMore ? fetched.slice(0, batchLimit) : fetched;
+    if (hasMore) {
+      state.report.blobs_skipped += 1;
     }
 
     const auth = await acquireOwnerToken(
@@ -361,11 +389,8 @@ async function sweepOwnerOrphans(
   if (!canAccessOwner(state, owner)) {
     return false;
   }
-  const knownByPackage = await listKnownManifestsByPackage(
-    state.db,
-    owner.name,
-  );
-  if (knownByPackage.size === 0) {
+  const packages = await listOwnerPackages(state.db, owner.name);
+  if (packages.length === 0) {
     return false;
   }
 
@@ -384,7 +409,7 @@ async function sweepOwnerOrphans(
   }
 
   const ghcrOwner = owner.name.toLowerCase();
-  for (const [pkg, knownManifests] of knownByPackage) {
+  for (const pkg of packages) {
     const pkgClient = openGhcrPackage(
       state.config.githubApiUrl,
       ghcrOwner,
@@ -419,15 +444,24 @@ async function sweepOwnerOrphans(
         break;
       }
 
-      const orphans: DeleteTarget[] = pageResult.versions
-        .filter(
-          (v) =>
-            !knownManifests.has(v.name) &&
-            isFirnNarVersion(v) &&
-            v.updatedAt !== null &&
-            v.updatedAt <= orphanCutoff,
-        )
-        .map((v) => ({ versionId: v.id, manifestDigest: v.name }));
+      const candidates = pageResult.versions.filter(
+        (v) =>
+          isFirnNarVersion(v) &&
+          v.updatedAt !== null &&
+          v.updatedAt <= orphanCutoff,
+      );
+      let orphans: DeleteTarget[] = [];
+      if (candidates.length > 0) {
+        const known = await existingManifestDigests(
+          state.db,
+          owner.name,
+          pkg,
+          candidates.map((v) => v.name),
+        );
+        orphans = candidates
+          .filter((v) => !known.has(v.name))
+          .map((v) => ({ versionId: v.id, manifestDigest: v.name }));
+      }
 
       const result = await deleteBatch(
         state,
@@ -472,19 +506,36 @@ export async function runGc(
   db: SqlDatabase,
   config: LoadedConfig,
   dryRun: boolean,
+  options: RunGcOptions = {},
 ): Promise<GcReport> {
   const now = unixNow();
+  const maintenanceInterval = options.maintenanceIntervalSeconds ?? 0;
+  const schedule =
+    !dryRun && maintenanceInterval > 0
+      ? await getGcScheduleState(db)
+      : { lastMainLruAt: 0, lastOrphanSweepAt: 0 };
+  const runMainLru =
+    dryRun ||
+    maintenanceInterval <= 0 ||
+    now - schedule.lastMainLruAt >= maintenanceInterval;
+  const runOrphanSweep =
+    !dryRun &&
+    (maintenanceInterval <= 0 ||
+      now - schedule.lastOrphanSweepAt >= maintenanceInterval);
+
   const report: GcReport = {
     pr_paths_removed: await evictExpiredPrScopes(
       db,
       now - config.gc.prTtlDays * SECONDS_PER_DAY,
       dryRun,
     ),
-    main_paths_removed: await evictStaleMainPaths(
-      db,
-      now - config.gc.mainLruDays * SECONDS_PER_DAY,
-      dryRun,
-    ),
+    main_paths_removed: runMainLru
+      ? await evictStaleMainPaths(
+          db,
+          now - config.gc.mainLruDays * SECONDS_PER_DAY,
+          dryRun,
+        )
+      : 0,
     blobs_deleted: 0,
     blobs_blocked: 0,
     blobs_skipped: 0,
@@ -501,6 +552,11 @@ export async function runGc(
     orphansDeleted: 0,
   };
   const owners = [...config.ownersByName.values()];
+  const scheduleUpdates: Partial<GcScheduleState> = {};
+
+  if (!dryRun && runMainLru) {
+    scheduleUpdates.lastMainLruAt = now;
+  }
 
   if (dryRun) {
     for (const owner of owners) {
@@ -510,8 +566,14 @@ export async function runGc(
     }
   } else {
     await gcUnreferencedBlobs(state, owners);
-    if (report.blobs_skipped === 0) {
+    if (runOrphanSweep && report.blobs_skipped === 0) {
       await sweepOrphanManifests(state, owners, now - ORPHAN_GRACE_SECONDS);
+      if (report.blobs_skipped === 0) {
+        scheduleUpdates.lastOrphanSweepAt = now;
+      }
+    }
+    if (Object.keys(scheduleUpdates).length > 0) {
+      await recordGcScheduleState(db, scheduleUpdates);
     }
   }
 

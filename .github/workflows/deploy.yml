@@ -57,6 +57,7 @@ jobs:
           FIRN_GC_PR_TTL_DAYS: ${{ vars.FIRN_GC_PR_TTL_DAYS }}
           FIRN_GC_MAIN_LRU_DAYS: ${{ vars.FIRN_GC_MAIN_LRU_DAYS }}
           FIRN_GC_MAX_SUBREQUESTS: ${{ vars.FIRN_GC_MAX_SUBREQUESTS }}
+          FIRN_GC_CRON: ${{ vars.FIRN_GC_CRON }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             pnpm run deploy -- --dry-run

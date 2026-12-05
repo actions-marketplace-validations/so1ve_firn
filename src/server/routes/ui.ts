@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 
+import { errorMessage } from "../../shared/format.ts";
 import { unixNow } from "../../shared/nix-format.ts";
 import type { AppBindings } from "../app.ts";
 import { HttpError, parseOwnerQuery } from "../app.ts";
@@ -10,11 +11,29 @@ import {
   listPrScopes,
   listStorePaths,
 } from "../db.ts";
+import { log } from "../log.ts";
 import { renderDashboardPage, renderPathRows } from "../ui/page.ts";
+
+const DASHBOARD_CACHE_MAX_AGE = 60;
+
+function dashboardCacheKeyForUrl(rawUrl: string): Request {
+  const url = new URL(rawUrl);
+
+  return new Request(`${url.origin}/`, { method: "GET" });
+}
 
 export async function handleDashboard(
   c: Context<AppBindings>,
 ): Promise<Response> {
+  const edgeCache = c.get("edgeCache");
+  const cacheKey = edgeCache ? dashboardCacheKeyForUrl(c.req.url) : null;
+  if (edgeCache && cacheKey) {
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const config = c.get("config");
   const db = c.get("readDb");
   const [cache, owners, prs, paths] = await Promise.all([
@@ -24,7 +43,7 @@ export async function handleDashboard(
     listStorePaths(db, null, null, 50),
   ]);
 
-  return c.html(
+  const response = await c.html(
     renderDashboardPage({
       publicBaseUrl: config.publicBaseUrl,
       mainPublicKey: config.mainKey.publicString(),
@@ -37,7 +56,22 @@ export async function handleDashboard(
       paths,
       now: unixNow(),
     }),
+    200,
+    {
+      "Cache-Control": `public, max-age=${DASHBOARD_CACHE_MAX_AGE}`,
+    },
   );
+  if (edgeCache && cacheKey) {
+    c.get("waitUntil")(
+      edgeCache.put(cacheKey, response.clone()).catch((error: unknown) => {
+        log.warn("failed to populate dashboard edge cache", {
+          error: errorMessage(error),
+        });
+      }),
+    );
+  }
+
+  return response;
 }
 
 export async function respondWithStorePaths(

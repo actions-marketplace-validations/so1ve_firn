@@ -47,7 +47,7 @@ gitignored `wrangler.local.jsonc`.
    - Optional: `FIRN_CUSTOM_DOMAIN` (e.g. `cache.example.com`),
      `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`, `FIRN_GITHUB_APP_ID`,
      `FIRN_GC_PR_TTL_DAYS`, `FIRN_GC_MAIN_LRU_DAYS`,
-     `FIRN_GC_MAX_SUBREQUESTS`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`
+     `FIRN_GC_MAX_SUBREQUESTS`, `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
 5. Configure the secrets below in the Cloudflare dashboard or via
    `wrangler secret put`.

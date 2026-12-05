@@ -21,14 +21,80 @@ export const DEFAULT_MIGRATIONS_DIR = path.resolve(
   "../../../migrations",
 );
 
-export const splitSqlStatements = (sql: string): string[] =>
-  sql
+const stripCommentLines = (raw: string): string =>
+  raw
     .split(/\r?\n/)
     .filter((line) => !line.trimStart().startsWith("--"))
     .join("\n")
-    .split(";")
-    .map((statement) => statement.trim())
-    .filter(Boolean);
+    .trim();
+
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let inSingleQuote = false;
+  let blockDepth = 0;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+
+    if (inSingleQuote) {
+      if (ch === "'" && sql[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingleQuote = false;
+      }
+
+      continue;
+    }
+
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      if (nl === -1) {
+        break;
+      }
+      i = nl;
+
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingleQuote = true;
+
+      continue;
+    }
+
+    if (/[a-z_]/i.test(ch)) {
+      let end = i + 1;
+      while (end < sql.length && /\w/.test(sql[end])) {
+        end += 1;
+      }
+      const word = sql.slice(i, end).toUpperCase();
+      if (word === "BEGIN" || word === "CASE") {
+        blockDepth += 1;
+      } else if (word === "END" && blockDepth > 0) {
+        blockDepth -= 1;
+      }
+      i = end - 1;
+
+      continue;
+    }
+
+    if (ch === ";" && blockDepth === 0) {
+      const stmt = stripCommentLines(sql.slice(start, i));
+      if (stmt) {
+        statements.push(stmt);
+      }
+      start = i + 1;
+    }
+  }
+
+  const tail = stripCommentLines(sql.slice(start));
+  if (tail) {
+    statements.push(tail);
+  }
+
+  return statements;
+}
 
 export const loadMigrations = (
   migrationsDir: string = DEFAULT_MIGRATIONS_DIR,

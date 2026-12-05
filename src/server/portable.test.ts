@@ -53,8 +53,20 @@ describe("portable Firn server & database adapters", () => {
       "0002_blob_version_id.sql",
       "0003_query_indexes.sql",
       "0004_drop_redundant_indexes.sql",
+      "0005_gc_perf.sql",
     ]);
     expect(migrations.every((m) => m.statements.length > 0)).toBeTruthy();
+
+    const perfMigration = migrations.at(-1)!;
+
+    expect(
+      perfMigration.statements.some(
+        (stmt) =>
+          stmt.startsWith("CREATE TRIGGER") &&
+          stmt.includes("UPDATE blobs SET ref_count") &&
+          stmt.endsWith("END"),
+      ),
+    ).toBeTruthy();
   });
 
   it("runs full SQLite migrations, DB queries, and Hono app on Node 24 node:sqlite", async () => {
@@ -508,7 +520,7 @@ describe("portable Firn server & database adapters", () => {
         /^cache\.cli-test-1:/,
       );
       expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
-      expect(migrateOut.stdout).toContain("Applied 4 migration(s)");
+      expect(migrateOut.stdout).toContain("Applied 5 migration(s)");
 
       const runCliError = (
         args: string[],
@@ -1345,12 +1357,92 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
+      // Stale PR paths must not defeat the main-scope short-circuit.
+      const prHash = "cccccccccccccccccccccccccccccccc";
+      await commitEntries(trackedDb, [
+        {
+          ownerId: "so1ve",
+          scope: prScope("so1ve", "demo", 1),
+          prInfo: { repo: "demo", number: 1 },
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"c".repeat(64)}`,
+          blobDigest: "3".repeat(64),
+          fileSize: 100,
+          storeHash: prHash,
+          storePath: `/nix/store/${prHash}-pr-stale`,
+          narHash: zeroHash,
+          narSize: 200,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "cache.local-1:sig",
+          now: 100,
+        },
+      ]);
+
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(1);
       expect(allCalls).toBe(1);
       await expect(
         getNarInfo(db, MAIN_SCOPE, liveHash),
       ).resolves.not.toBeNull();
       await expect(getNarInfo(db, MAIN_SCOPE, staleHash)).resolves.toBeNull();
+
+      // Retained stale dependencies get bumped to their live root timestamp so subsequent runs short-circuit.
+      const retainedDepHash = "dddddddddddddddddddddddddddddddd";
+      const liveRootHash = "ffffffffffffffffffffffffffffffff";
+      await commitEntries(trackedDb, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"d".repeat(64)}`,
+          blobDigest: "4".repeat(64),
+          fileSize: 100,
+          storeHash: retainedDepHash,
+          storePath: `/nix/store/${retainedDepHash}-dep`,
+          narHash: zeroHash,
+          narSize: 200,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "cache.local-1:sig",
+          now: 200,
+        },
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"f".repeat(64)}`,
+          blobDigest: "5".repeat(64),
+          fileSize: 100,
+          storeHash: liveRootHash,
+          storePath: `/nix/store/${liveRootHash}-root`,
+          narHash: zeroHash,
+          narSize: 200,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [`${retainedDepHash}-dep`],
+          signature: "cache.local-1:sig",
+          now: 1000,
+        },
+      ]);
+
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      expect(allCalls).toBe(2);
+      expect(
+        (await getNarInfo(db, MAIN_SCOPE, retainedDepHash))?.lastAccessedAt,
+      ).toBe(1000);
+
+      // Next run short-circuits with zero full-table scans.
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      expect(allCalls).toBe(2);
+
+      // Once the live root itself becomes stale, the entire closure expires together.
+      await expect(evictStaleMainPaths(trackedDb, 1001, false)).resolves.toBe(
+        3,
+      );
     } finally {
       db.close();
     }

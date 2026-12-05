@@ -867,8 +867,32 @@ describe("firn worker", () => {
 
     expect(htmlRes.status).toBe(200);
     expect(htmlRes.headers.get("content-type")).toContain("text/html");
+    expect(htmlRes.headers.get("cache-control")).toBe("public, max-age=60");
 
     const body = await htmlRes.text();
+
+    // Repeat dashboard hits serve from caches.default without hitting D1.
+    const originalDb = testEnv.DB;
+    const throwingDb = {
+      prepare() {
+        throw new Error("D1 should not be queried on dashboard edge cache hit");
+      },
+      batch() {
+        throw new Error("D1 should not be queried on dashboard edge cache hit");
+      },
+      withSession() {
+        return throwingDb;
+      },
+    } as unknown as D1Database;
+    testEnv.DB = throwingDb;
+    try {
+      const cachedDash = await callWorker("/?ref=cache-check");
+
+      expect(cachedDash.status).toBe(200);
+      await expect(cachedDash.text()).resolves.toBe(body);
+    } finally {
+      testEnv.DB = originalDb;
+    }
 
     expect(body).toContain("<!doctype html>");
     expect(body).toContain(mainKey.publicString());
@@ -1562,5 +1586,73 @@ describe("firn worker", () => {
     expect(throttledRes.status).toBe(429);
     expect(throttledRes.headers.get("retry-after")).toBe("5");
     expect(throttledRes.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("throttles daily main-LRU and orphan sweeps on scheduled ticks while draining unreferenced blobs every tick", async () => {
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let versionsListCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          new URL(new Request(input, init).url).pathname.endsWith("/versions")
+        ) {
+          versionsListCalls += 1;
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/sched" });
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/sched-cache",
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-live",
+      "live-nar",
+    );
+
+    async function runScheduled() {
+      const ctx = createExecutionContext();
+      worker.scheduled({} as ScheduledController, testEnv, ctx);
+      await waitOnExecutionContext(ctx);
+    }
+
+    // First scheduled run executes daily orphan sweep (1 GHCR versions list call).
+    await runScheduled();
+
+    expect(versionsListCalls).toBe(1);
+
+    // Second scheduled run shortly after skips the daily orphan sweep...
+    await runScheduled();
+
+    expect(versionsListCalls).toBe(1);
+
+    // ...but still drains newly unreferenced blobs immediately!
+    const prJwt = await issueOidcJwt({
+      repository: "so1ve/sched",
+      ref: "refs/pull/55/merge",
+      event_name: "pull_request",
+    });
+    await uploadAndCommit(
+      prJwt,
+      "so1ve/sched-cache",
+      "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pr-drain",
+      "pr-drain-nar",
+    );
+
+    expect(
+      (await callAdmin("/api/v1/admin/prs/so1ve/sched/55", "DELETE")).status,
+    ).toBe(200);
+
+    await runScheduled();
+
+    await expect(
+      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+    ).resolves.toEqual([]);
+    expect(store.deletedVersions).toHaveLength(1);
+    // 1 list call from the first daily orphan sweep + 1 to resolve the PR blob version ID.
+    expect(versionsListCalls).toBe(2);
   });
 });

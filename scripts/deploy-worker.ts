@@ -18,6 +18,7 @@ const DEPLOY_ENV_KEYS = [
   "FIRN_GC_PR_TTL_DAYS",
   "FIRN_GC_MAIN_LRU_DAYS",
   "FIRN_GC_MAX_SUBREQUESTS",
+  "FIRN_GC_CRON",
 ] as const;
 
 export type DeployEnvOverrides = Partial<
@@ -111,6 +112,11 @@ export function mergeWranglerConfig(
     result.vars = { ...result.vars, PUBLIC_BASE_URL: publicBaseUrl };
   } else if (domains.length > 0 && !result.vars?.PUBLIC_BASE_URL) {
     result.vars = { ...result.vars, PUBLIC_BASE_URL: `https://${domains[0]}` };
+  }
+
+  const gcCron = env.FIRN_GC_CRON?.trim();
+  if (gcCron) {
+    result.triggers = { ...result.triggers, crons: [gcCron] };
   }
 
   for (const [envKey, varKey] of PASSTHROUGH_VARS) {
