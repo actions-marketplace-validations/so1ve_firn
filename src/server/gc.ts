@@ -6,6 +6,7 @@ import type { GcScheduleState, SqlDatabase } from "./db.ts";
 import {
   cacheBlobVersionIds,
   deleteBlobIfUnreferenced,
+  deleteBlobsIfUnreferenced,
   evictExpiredPrScopes,
   evictStaleMainPaths,
   existingManifestDigests,
@@ -171,8 +172,8 @@ async function deleteVersion(
 
     if (blobId !== undefined) {
       await markBlobGcBlocked(state.db, blobId, outcome.reason);
+      state.report.blobs_blocked += 1;
     }
-    state.report.blobs_blocked += 1;
     log.warn("GHCR refused deletion permanently", {
       owner: ownerName,
       package: pkg,
@@ -333,8 +334,10 @@ async function gcUnreferencedBlobs(
         listed = await pkgClient.listVersions(
           maxListPages,
           new Set(unknownBlobs.map((b) => b.manifestDigest)),
+          () => {
+            state.subrequests += 1;
+          },
         );
-        state.subrequests += listed.requestsUsed;
       } catch (error) {
         const detail = errorMessage(error);
         recordError(state, detail, unknownBlobs.length);
@@ -348,6 +351,7 @@ async function gcUnreferencedBlobs(
       }
 
       const resolvedTargets: DeleteTarget[] = [];
+      const absentBlobIds: number[] = [];
       for (const blob of unknownBlobs) {
         const versionId = listed.versions.get(blob.manifestDigest);
         if (versionId !== undefined) {
@@ -356,11 +360,17 @@ async function gcUnreferencedBlobs(
             manifestDigest: blob.manifestDigest,
             blobId: blob.id,
           });
-        } else if (!listed.complete) {
+        } else if (listed.complete) {
+          absentBlobIds.push(blob.id);
+        } else {
           state.report.blobs_skipped += 1;
-        } else if (await deleteBlobIfUnreferenced(state.db, blob.id)) {
-          state.report.blobs_deleted += 1;
         }
+      }
+      if (absentBlobIds.length > 0) {
+        state.report.blobs_deleted += await deleteBlobsIfUnreferenced(
+          state.db,
+          absentBlobIds,
+        );
       }
 
       const resolvedResult = await deleteBatch(
@@ -529,13 +539,7 @@ export async function runGc(
       now - config.gc.prTtlDays * SECONDS_PER_DAY,
       dryRun,
     ),
-    main_paths_removed: runMainLru
-      ? await evictStaleMainPaths(
-          db,
-          now - config.gc.mainLruDays * SECONDS_PER_DAY,
-          dryRun,
-        )
-      : 0,
+    main_paths_removed: 0,
     blobs_deleted: 0,
     blobs_blocked: 0,
     blobs_skipped: 0,
@@ -554,8 +558,26 @@ export async function runGc(
   const owners = [...config.ownersByName.values()];
   const scheduleUpdates: Partial<GcScheduleState> = {};
 
-  if (!dryRun && runMainLru) {
-    scheduleUpdates.lastMainLruAt = now;
+  if (runMainLru) {
+    try {
+      report.main_paths_removed = await evictStaleMainPaths(
+        db,
+        now - config.gc.mainLruDays * SECONDS_PER_DAY,
+        dryRun,
+      );
+      if (!dryRun) {
+        scheduleUpdates.lastMainLruAt = now;
+      }
+    } catch (error) {
+      if (dryRun) {
+        throw error;
+      }
+      const detail = errorMessage(error);
+      recordError(state, detail);
+      log.error("stale main path eviction failed; continuing blob GC", {
+        error: detail,
+      });
+    }
   }
 
   if (dryRun) {
@@ -567,8 +589,15 @@ export async function runGc(
   } else {
     await gcUnreferencedBlobs(state, owners);
     if (runOrphanSweep && report.blobs_skipped === 0) {
+      const errorsBeforeSweep = report.blob_errors;
       await sweepOrphanManifests(state, owners, now - ORPHAN_GRACE_SECONDS);
-      if (report.blobs_skipped === 0) {
+      const sweepFailed = report.blob_errors > errorsBeforeSweep;
+      // Sleep for the maintenance interval once no errors occurred and either the sweep finished
+      // or hit the subrequest cap without finding orphans (prevents 30m re-scans on huge packages).
+      if (
+        !sweepFailed &&
+        (report.blobs_skipped === 0 || state.orphansDeleted === 0)
+      ) {
         scheduleUpdates.lastOrphanSweepAt = now;
       }
     }

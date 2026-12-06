@@ -1655,4 +1655,68 @@ describe("firn worker", () => {
     // 1 list call from the first daily orphan sweep + 1 to resolve the PR blob version ID.
     expect(versionsListCalls).toBe(2);
   });
+
+  it("advances orphan sweep schedule on budget-capped large packages with zero orphans, but retries after errors", async () => {
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let versionsListCalls = 0;
+    let failListing = true;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          new URL(new Request(input, init).url).pathname.endsWith("/versions")
+        ) {
+          versionsListCalls += 1;
+          if (failListing) {
+            return new Response("upstream error", { status: 500 });
+          }
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/huge" });
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/huge-cache",
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-live",
+      "live-nar",
+    );
+
+    // Populate >200 non-orphan versions so GC_MAX_SUBREQUESTS=5 hits budget on page 2 with 0 orphans.
+    const existing = store.versions.get("so1ve/huge-cache") ?? [];
+    for (let i = 0; i < 210; i += 1) {
+      existing.push({
+        id: 5000 + i,
+        name: `sha256:${String(i).padStart(64, "0")}`,
+        metadata: { container: { tags: ["latest"] } },
+      });
+    }
+    store.versions.set("so1ve/huge-cache", existing);
+    testEnv.GC_MAX_SUBREQUESTS = "5";
+
+    async function runScheduled() {
+      const ctx = createExecutionContext();
+      worker.scheduled({} as ScheduledController, testEnv, ctx);
+      await waitOnExecutionContext(ctx);
+    }
+
+    // Run 1 fails listing -> must NOT advance lastOrphanSweepAt.
+    await runScheduled();
+
+    expect(versionsListCalls).toBe(1);
+
+    // Run 2 scans 2 pages up to the 5-subrequest budget with 0 orphans -> advances lastOrphanSweepAt.
+    failListing = false;
+    await runScheduled();
+
+    expect(versionsListCalls).toBe(3);
+
+    // Run 3 skips orphan sweep instead of re-scanning page 1 every 30 minutes.
+    await runScheduled();
+
+    expect(versionsListCalls).toBe(3);
+  });
 });

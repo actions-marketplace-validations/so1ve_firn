@@ -458,14 +458,19 @@ export function openGhcrPackage(
   return {
     listPage,
 
-    async listVersions(maxPages: number, targetDigests?: ReadonlySet<string>) {
+    async listVersions(
+      maxPages: number,
+      targetDigests?: ReadonlySet<string>,
+      onRequest?: () => void,
+    ) {
       const versions = new Map<string, number>();
       const remaining = targetDigests ? new Set(targetDigests) : null;
       let requestsUsed = 0;
 
       for (let page = 1; page <= maxPages; page++) {
-        const result = await listPage(page);
         requestsUsed += 1;
+        onRequest?.();
+        const result = await listPage(page);
         if (result.notFound) {
           return { versions, requestsUsed, complete: true };
         }

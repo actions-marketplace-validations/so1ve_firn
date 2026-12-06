@@ -3,7 +3,7 @@ import type { LoadedConfig, ServerRuntimeEnv } from "../server/config.ts";
 import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
 import type { CloseableSqlDatabase } from "../server/db.ts";
-import { runGc } from "../server/gc.ts";
+import { SCHEDULED_MAINTENANCE_INTERVAL_SECONDS, runGc } from "../server/gc.ts";
 import type { GcReport } from "../shared/protocol.ts";
 
 export interface WebRuntimeEnv extends ServerRuntimeEnv {
@@ -75,7 +75,9 @@ export function createWebApp(
     runScheduledGc: async () => {
       const { db, config } = await ensureInitialized();
 
-      return runGc(db, config, false);
+      return runGc(db, config, false, {
+        maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
+      });
     },
     close(): void {
       dbInstance?.close();
