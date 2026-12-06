@@ -180,6 +180,10 @@ export async function commitEntries(
             ON CONFLICT(owner_id, ghcr_package, blob_digest) DO UPDATE SET
               manifest_digest = excluded.manifest_digest,
               file_size = excluded.file_size,
+              ghcr_version_id = CASE
+                WHEN manifest_digest != excluded.manifest_digest THEN NULL
+                ELSE ghcr_version_id
+              END,
               gc_blocked = 0,
               gc_block_reason = NULL
             WHERE manifest_digest != excluded.manifest_digest
@@ -354,42 +358,36 @@ export async function evictExpiredPrScopes(
   cutoffTs: number,
   dryRun: boolean,
 ): Promise<number> {
-  const expired = await db.all<{ scope: string }>(
-    `SELECT ${PR_SCOPE_EXPR} AS scope FROM pr_scopes WHERE updated_at < ?1`,
+  const hasExpired = await db.first<{ found: number }>(
+    "SELECT 1 AS found FROM pr_scopes WHERE updated_at < ?1 LIMIT 1",
     [cutoffTs],
   );
-  if (expired.length === 0) {
+  if (!hasExpired) {
     return 0;
   }
 
-  const scopes = expired.map((row) => row.scope);
+  const expiredSubquery = `SELECT ${PR_SCOPE_EXPR} FROM pr_scopes WHERE updated_at < ?1`;
   if (dryRun) {
-    let total = 0;
-    for (const chunk of chunks(scopes)) {
-      const row = await db.first<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM store_paths WHERE scope IN (${placeholders(chunk.length)})`,
-        chunk,
-      );
-      total += row?.count ?? 0;
-    }
+    const row = await db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM store_paths WHERE scope IN (${expiredSubquery})`,
+      [cutoffTs],
+    );
 
-    return total;
+    return row?.count ?? 0;
   }
 
-  const statements: SqlStatement[] = chunks(scopes).map((chunk) => ({
-    sql: `DELETE FROM store_paths WHERE scope IN (${placeholders(chunk.length)}) RETURNING 1`,
-    params: chunk,
-  }));
-  statements.push({
-    sql: "DELETE FROM pr_scopes WHERE updated_at < ?1",
-    params: [cutoffTs],
-  });
+  const [pathsRes] = await db.batch([
+    {
+      sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING 1`,
+      params: [cutoffTs],
+    },
+    {
+      sql: "DELETE FROM pr_scopes WHERE updated_at < ?1",
+      params: [cutoffTs],
+    },
+  ]);
 
-  const results = await db.batch(statements);
-
-  return results
-    .slice(0, -1)
-    .reduce((sum, res) => sum + (res?.changes ?? 0), 0);
+  return pathsRes?.changes ?? 0;
 }
 
 export async function evictStaleMainPaths(
@@ -422,34 +420,53 @@ export async function evictStaleMainPaths(
   }));
 
   const byBasename = new Map(nodes.map((node, i) => [node.basename, i]));
-  const liveRoots: number[] = [];
+  const liveRoots: { idx: number; ts: number }[] = [];
   for (const [i, node] of nodes.entries()) {
     if (node.lastAccessedAt >= cutoffTs) {
-      liveRoots.push(i);
+      liveRoots.push({ idx: i, ts: node.lastAccessedAt });
     }
   }
-  liveRoots.sort((a, b) => nodes[b].lastAccessedAt - nodes[a].lastAccessedAt);
+
+  // Active PR overlays depend on main paths without duplicating them; pin their transitive main deps.
+  const activePrScopes = await db.all<{ scope: string }>(
+    `SELECT ${PR_SCOPE_EXPR} AS scope FROM pr_scopes`,
+  );
+  for (const scopeChunk of chunks(activePrScopes.map((row) => row.scope))) {
+    const prRows = await db.all<{ references_json: string }>(
+      `SELECT references_json FROM store_paths WHERE scope IN (${placeholders(scopeChunk.length)})`,
+      scopeChunk,
+    );
+    for (const prRow of prRows) {
+      for (const ref of JSON.parse(prRow.references_json) as string[]) {
+        const depIdx = byBasename.get(ref);
+        if (depIdx !== undefined) {
+          liveRoots.push({ idx: depIdx, ts: cutoffTs });
+        }
+      }
+    }
+  }
+
+  liveRoots.sort((a, b) => b.ts - a.ts);
 
   const effectiveTs = new Float64Array(nodes.length);
   const visited = new Uint8Array(nodes.length);
   const queue: number[] = [];
 
-  for (const rootIdx of liveRoots) {
-    if (visited[rootIdx] === 1) {
+  for (const root of liveRoots) {
+    if (visited[root.idx] === 1) {
       continue;
     }
-    const rootTs = nodes[rootIdx].lastAccessedAt;
-    visited[rootIdx] = 1;
-    effectiveTs[rootIdx] = rootTs;
+    visited[root.idx] = 1;
+    effectiveTs[root.idx] = root.ts;
     queue.length = 0;
-    queue.push(rootIdx);
+    queue.push(root.idx);
 
     for (const idx of queue) {
       for (const ref of nodes[idx].references) {
         const depIdx = byBasename.get(ref);
         if (depIdx !== undefined && visited[depIdx] === 0) {
           visited[depIdx] = 1;
-          effectiveTs[depIdx] = rootTs;
+          effectiveTs[depIdx] = root.ts;
           queue.push(depIdx);
         }
       }
@@ -457,7 +474,7 @@ export async function evictStaleMainPaths(
   }
 
   const victimIds: number[] = [];
-  const refreshed: { id: number; lastAccessedAt: number }[] = [];
+  const refreshedByTs = new Map<number, number[]>();
   for (const [i, node] of nodes.entries()) {
     if (visited[i] === 0) {
       victimIds.push(node.id);
@@ -465,30 +482,45 @@ export async function evictStaleMainPaths(
       node.lastAccessedAt < cutoffTs &&
       effectiveTs[i] > node.lastAccessedAt
     ) {
-      refreshed.push({ id: node.id, lastAccessedAt: effectiveTs[i] });
+      let ids = refreshedByTs.get(effectiveTs[i]);
+      if (!ids) {
+        ids = [];
+        refreshedByTs.set(effectiveTs[i], ids);
+      }
+      ids.push(node.id);
     }
   }
 
-  if (dryRun || (victimIds.length === 0 && refreshed.length === 0)) {
+  if (dryRun || (victimIds.length === 0 && refreshedByTs.size === 0)) {
     return victimIds.length;
   }
 
-  const statements: SqlStatement[] = [
-    ...chunks(victimIds).map((chunk) => ({
-      sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)})`,
-      params: chunk,
-    })),
-    ...refreshed.map(({ id, lastAccessedAt }) => ({
-      sql: "UPDATE store_paths SET last_accessed_at = ?1 WHERE id = ?2 AND last_accessed_at < ?1",
-      params: [lastAccessedAt, id],
-    })),
-  ];
+  const deleteStatements: SqlStatement[] = chunks(victimIds).map((chunk) => ({
+    sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)}) AND last_accessed_at < ?${chunk.length + 1} RETURNING 1`,
+    params: [...chunk, cutoffTs],
+  }));
+  const refreshStatements: SqlStatement[] = [];
+  for (const [ts, ids] of refreshedByTs) {
+    for (const chunk of chunks(ids)) {
+      refreshStatements.push({
+        sql: `UPDATE store_paths SET last_accessed_at = ?1 WHERE id IN (${placeholders(chunk.length, 2)}) AND last_accessed_at < ?1`,
+        params: [ts, ...chunk],
+      });
+    }
+  }
 
-  for (const batch of chunks(statements)) {
+  let removed = 0;
+  for (const batch of chunks(deleteStatements)) {
+    const results = await db.batch(batch);
+    for (const res of results) {
+      removed += res.changes;
+    }
+  }
+  for (const batch of chunks(refreshStatements)) {
     await db.batch(batch);
   }
 
-  return victimIds.length;
+  return removed;
 }
 
 export const listUnreferencedBlobs = (
@@ -625,6 +657,34 @@ export async function deleteBlobIfUnreferenced(
   return result.changes > 0;
 }
 
+export async function deleteBlobsIfUnreferenced(
+  db: SqlDatabase,
+  blobIds: readonly number[],
+): Promise<number> {
+  if (blobIds.length === 0) {
+    return 0;
+  }
+
+  const statements: SqlStatement[] = chunks(blobIds).map((chunk) => ({
+    sql: `DELETE FROM blobs
+          WHERE id IN (${placeholders(chunk.length)})
+            AND ref_count = 0
+            AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = blobs.id)
+          RETURNING 1`,
+    params: chunk,
+  }));
+
+  let deleted = 0;
+  for (const batch of chunks(statements)) {
+    const results = await db.batch(batch);
+    for (const res of results) {
+      deleted += res.changes;
+    }
+  }
+
+  return deleted;
+}
+
 export async function markBlobGcBlocked(
   db: SqlDatabase,
   blobId: number,
@@ -732,10 +792,15 @@ export async function listStorePaths(
   query: string | null = null,
   sort: StorePathSort = "accessed",
 ): Promise<StorePathSummary[]> {
+  // When ordering by access time without narrower filters, disqualify blobs(owner_id) so SQLite scans idx_store_paths_accessed.
+  const ownerClause =
+    sort === "accessed" && scope === null && query === null
+      ? "+b.owner_id = ?"
+      : "b.owner_id = ?";
   const { where, params } = buildWhere([
-    ["b.owner_id = ?", ownerId],
+    [ownerClause, ownerId],
     ["sp.scope = ?", scope],
-    ["sp.store_path LIKE ?", query ? `%${query}%` : null],
+    ["INSTR(LOWER(sp.store_path), LOWER(?)) > 0", query],
   ]);
   params.push(limit);
 
@@ -763,7 +828,7 @@ export async function deleteStorePaths(
     ["blob_id IN (SELECT id FROM blobs WHERE owner_id = ?)", filters.ownerId],
     ["scope = ?", filters.scope],
     ["store_hash = ?", filters.storeHash],
-    ["store_path LIKE ?", filters.query ? `%${filters.query}%` : null],
+    ["INSTR(LOWER(store_path), LOWER(?)) > 0", filters.query],
   ]);
 
   return (await db.run(`DELETE FROM store_paths ${where} RETURNING 1`, params))

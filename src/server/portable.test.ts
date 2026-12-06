@@ -32,6 +32,7 @@ import {
   cacheStats,
   commitEntries,
   deleteBlobIfUnreferenced,
+  deleteBlobsIfUnreferenced,
   deleteStorePaths,
   evictExpiredPrScopes,
   evictStaleMainPaths,
@@ -1295,13 +1296,15 @@ describe("portable Firn server & database adapters", () => {
     try {
       await applyMigrations(db);
 
-      let allCalls = 0;
+      let mainScans = 0;
       const trackedDb: typeof db = {
         first: (...args) => db.first(...args),
-        async all(...args) {
-          allCalls += 1;
+        async all(sql, params) {
+          if (sql.includes("WHERE scope = 'main'")) {
+            mainScans += 1;
+          }
 
-          return db.all(...args);
+          return db.all(sql, params);
         },
         run: (...args) => db.run(...args),
         batch: (...args) => db.batch(...args),
@@ -1335,7 +1338,7 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
-      expect(allCalls).toBe(0);
+      expect(mainScans).toBe(0);
 
       await commitEntries(trackedDb, [
         {
@@ -1382,7 +1385,7 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(1);
-      expect(allCalls).toBe(1);
+      expect(mainScans).toBe(1);
       await expect(
         getNarInfo(db, MAIN_SCOPE, liveHash),
       ).resolves.not.toBeNull();
@@ -1431,14 +1434,14 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
-      expect(allCalls).toBe(2);
+      expect(mainScans).toBe(2);
       expect(
         (await getNarInfo(db, MAIN_SCOPE, retainedDepHash))?.lastAccessedAt,
       ).toBe(1000);
 
       // Next run short-circuits with zero full-table scans.
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
-      expect(allCalls).toBe(2);
+      expect(mainScans).toBe(2);
 
       // Once the live root itself becomes stale, the entire closure expires together.
       await expect(evictStaleMainPaths(trackedDb, 1001, false)).resolves.toBe(
@@ -1486,6 +1489,192 @@ describe("portable Firn server & database adapters", () => {
         expect(plan).toContain("idx_store_paths_blob_id");
         expect(plan).not.toContain("idx_store_paths_scope_accessed");
       }
+
+      // listStorePaths filtered by owner (sorted by accessed) must use idx_store_paths_accessed, not temp B-tree sort.
+      const ownerPlans: string[] = [];
+      const inspectAllDb: typeof db = {
+        ...db,
+        async all(sql, params) {
+          const rows = await db.all<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${sql}`,
+            params,
+          );
+          ownerPlans.push(rows.map((r) => r.detail).join("\n"));
+
+          return db.all(sql, params);
+        },
+      };
+      await listStorePaths(inspectAllDb, "so1ve", null, 50, null, "accessed");
+
+      expect(ownerPlans).toHaveLength(1);
+      expect(ownerPlans[0]).toContain("idx_store_paths_accessed");
+      expect(ownerPlans[0]).not.toContain("USE TEMP B-TREE");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("matches literal substrings without LIKE wildcards, pins PR main deps, and clears stale ghcr_version_id", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      await applyMigrations(db);
+      const zeroHash =
+        "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+      const h1 = "11111111111111111111111111111111";
+      const h2 = "22222222222222222222222222222222";
+      const h3 = "33333333333333333333333333333333";
+      const longSuffix = "x".repeat(60);
+
+      await commitEntries(db, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"1".repeat(64)}`,
+          blobDigest: "1".repeat(64),
+          fileSize: 100,
+          storeHash: h1,
+          storePath: `/nix/store/${h1}-lib_tools-${longSuffix}`,
+          narHash: zeroHash,
+          narSize: 100,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "sig",
+          now: 100,
+        },
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"2".repeat(64)}`,
+          blobDigest: "2".repeat(64),
+          fileSize: 100,
+          storeHash: h2,
+          storePath: `/nix/store/${h2}-lib-tools`,
+          narHash: zeroHash,
+          narSize: 100,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "sig",
+          now: 100,
+        },
+        {
+          ownerId: "so1ve",
+          scope: prScope("so1ve", "demo", 9),
+          prInfo: { repo: "demo", number: 9 },
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"3".repeat(64)}`,
+          blobDigest: "3".repeat(64),
+          fileSize: 100,
+          storeHash: h3,
+          storePath: `/nix/store/${h3}-pr-app`,
+          narHash: zeroHash,
+          narSize: 100,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [`${h2}-lib-tools`],
+          signature: "sig",
+          now: 500,
+        },
+      ]);
+
+      // Active PR pins its main dependency (h2) even though h2 is older than cutoff; h1 is evicted.
+      await expect(evictStaleMainPaths(db, 300, false)).resolves.toBe(1);
+      await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
+      await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
+
+      // Re-add h1 and test literal substring search & deletion (including >50 byte patterns and _).
+      await commitEntries(db, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"1".repeat(64)}`,
+          blobDigest: "1".repeat(64),
+          fileSize: 100,
+          storeHash: h1,
+          storePath: `/nix/store/${h1}-lib_tools-${longSuffix}`,
+          narHash: zeroHash,
+          narSize: 100,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "sig",
+          now: 500,
+        },
+      ]);
+
+      const foundLong = await listStorePaths(
+        db,
+        "so1ve",
+        MAIN_SCOPE,
+        10,
+        `lib_tools-${longSuffix}`,
+      );
+
+      expect(foundLong).toHaveLength(1);
+      expect(foundLong[0]?.store_path).toContain("lib_tools");
+
+      // Deleting with underscore must NOT remove lib-tools.
+      await expect(
+        deleteStorePaths(db, {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          storeHash: null,
+          query: "lib_tools",
+        }),
+      ).resolves.toBe(1);
+      await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
+      await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
+
+      // Batch delete unreferenced blobs removes h1 blob but keeps h2 blob.
+      const h1Blob = await db.first<{ id: number }>(
+        "SELECT id FROM blobs WHERE blob_digest = ?1",
+        ["1".repeat(64)],
+      );
+      const h2Blob = await db.first<{ id: number }>(
+        "SELECT id FROM blobs WHERE blob_digest = ?1",
+        ["2".repeat(64)],
+      );
+
+      await expect(
+        deleteBlobsIfUnreferenced(db, [h1Blob!.id, h2Blob!.id]),
+      ).resolves.toBe(1);
+
+      // Recommitting same blob_digest under a new manifest_digest clears cached ghcr_version_id.
+      await cacheBlobVersionIds(db, [{ blobId: h2Blob!.id, versionId: 999 }]);
+      await commitEntries(db, [
+        {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "demo-cache",
+          manifestDigest: `sha256:${"9".repeat(64)}`,
+          blobDigest: "2".repeat(64),
+          fileSize: 100,
+          storeHash: h2,
+          storePath: `/nix/store/${h2}-lib-tools`,
+          narHash: zeroHash,
+          narSize: 100,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "sig",
+          now: 600,
+        },
+      ]);
+
+      const updatedBlob = await db.first<{ ghcr_version_id: number | null }>(
+        "SELECT ghcr_version_id FROM blobs WHERE id = ?1",
+        [h2Blob!.id],
+      );
+
+      expect(updatedBlob?.ghcr_version_id).toBeNull();
     } finally {
       db.close();
     }

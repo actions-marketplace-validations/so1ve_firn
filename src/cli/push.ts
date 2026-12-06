@@ -26,6 +26,7 @@ import { formatBytes, formatDurationMs, formatStorePath } from "./format.ts";
 
 const execFileAsync = promisify(execFile);
 const COMMIT_BATCH_SIZE = 15;
+const PLAN_BATCH_SIZE = 2000;
 const TOKEN_REFRESH_MS = 180_000;
 
 export interface PushOptions {
@@ -526,14 +527,22 @@ export async function runPush(options: PushOptions): Promise<void> {
   const serverUrl = stripTrailingSlash(options.server);
   const auth = resolveAuth(serverUrl, options);
 
-  const plan = await postJson<PlanResponse>(
-    `${serverUrl}/api/v1/uploads/plan`,
-    await auth.getBearer(),
-    {
-      owner: options.owner,
-      store_paths: candidates.map((item) => item.path),
-    } satisfies PlanRequest,
-  );
+  let plan!: PlanResponse;
+  const missingHashes: string[] = [];
+  for (let i = 0; i < candidates.length; i += PLAN_BATCH_SIZE) {
+    const slice = candidates.slice(i, i + PLAN_BATCH_SIZE);
+    const pagePlan = await postJson<PlanResponse>(
+      `${serverUrl}/api/v1/uploads/plan`,
+      await auth.getBearer(),
+      {
+        owner: options.owner,
+        store_paths: slice.map((item) => item.path),
+      } satisfies PlanRequest,
+    );
+    plan = pagePlan;
+    missingHashes.push(...pagePlan.missing);
+  }
+  plan = { ...plan, missing: missingHashes };
 
   const alreadyCached = candidates.length - plan.missing.length;
   const planMeta = [
