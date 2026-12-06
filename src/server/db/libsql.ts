@@ -102,13 +102,21 @@ export function openLibsql(
         const rollbackPromise = batch
           .step()
           .condition(BatchCond.not(BatchCond.ok(commitStep)))
-          .run("ROLLBACK");
+          .run("ROLLBACK")
+          .catch(() => {});
+
+        // Suppress secondary step rejections if BEGIN or an earlier statement rejects.
+        void beginPromise.catch(() => {});
+        void commitPromise.catch(() => {});
+        for (const p of resultPromises) {
+          void p.catch(() => {});
+        }
 
         await batch.execute();
         await beginPromise;
         const settled = await Promise.all(resultPromises);
         await commitPromise;
-        await rollbackPromise.catch(() => {});
+        await rollbackPromise;
 
         return settled.map((res) => ({
           changes: res?.affectedRowCount ?? 0,

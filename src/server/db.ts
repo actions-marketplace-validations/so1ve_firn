@@ -300,22 +300,28 @@ export async function getNarInfo(
   return { ...rest, references: JSON.parse(references_json) as string[] };
 }
 
+export interface DownloadBlobRecord extends BlobRecord {
+  storePathId: number;
+  lastAccessedAt: number;
+}
+
 export function getBlobForDownload(
   db: SqlDatabase,
   scope: string,
   blobDigest: string,
-): Promise<BlobRecord | null> {
+): Promise<DownloadBlobRecord | null> {
   const isMain = scope === MAIN_SCOPE;
 
-  return db.first<BlobRecord>(
-    `SELECT ${BLOB_SELECT}
+  return db.first<DownloadBlobRecord>(
+    `SELECT ${BLOB_SELECT}, sp.id AS storePathId, sp.last_accessed_at AS lastAccessedAt
      FROM blobs b
-     WHERE b.blob_digest = ?1
-       AND EXISTS (
-         SELECT 1 FROM store_paths sp
-         -- Unary + disqualifies scope indexes so SQLite always probes idx_store_paths_blob_id(blob_id)
-         WHERE sp.blob_id = b.id AND ${isMain ? "+sp.scope = 'main'" : "+sp.scope IN (?2, 'main')"}
-       )
+     JOIN store_paths sp ON sp.blob_id = b.id
+     -- Unary + disqualifies scope indexes so SQLite always probes idx_store_paths_blob_id(blob_id)
+     WHERE b.blob_digest = ?1 AND ${
+       isMain
+         ? "+sp.scope = 'main'"
+         : "+sp.scope IN (?2, 'main') ORDER BY CASE WHEN sp.scope = ?2 THEN 0 ELSE 1 END"
+     }
      LIMIT 1`,
     isMain ? [blobDigest] : [blobDigest, scope],
   );

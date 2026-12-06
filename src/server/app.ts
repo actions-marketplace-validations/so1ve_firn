@@ -94,7 +94,10 @@ export function parsePrParams(
   if (!c.get("config").ownersByName.has(owner)) {
     throw new HttpError(404, `unknown owner '${owner}'`);
   }
-  const prNumber = Number.parseInt(c.req.param("number") ?? "", 10);
+  const rawNumber = c.req.param("number") ?? "";
+  const prNumber = /^\d+$/.test(rawNumber)
+    ? Number.parseInt(rawNumber, 10)
+    : Number.NaN;
   if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
     throw new HttpError(invalidNumberStatus, "invalid pull request number");
   }

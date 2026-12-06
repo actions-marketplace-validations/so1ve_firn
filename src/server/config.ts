@@ -199,7 +199,10 @@ async function buildConfig(
     SigningKeyPair.parseSecret(env.MAIN_SIGNING_KEY),
     SigningKeyPair.parseSecret(env.PR_SIGNING_KEY),
   ]);
-  if (mainKey.publicString() === prKey.publicString()) {
+  const keyMaterial = (pub: string): string => pub.slice(pub.indexOf(":") + 1);
+  if (
+    keyMaterial(mainKey.publicString()) === keyMaterial(prKey.publicString())
+  ) {
     throw new Error(
       "MAIN_SIGNING_KEY and PR_SIGNING_KEY must use distinct signing keys",
     );

@@ -25,9 +25,13 @@ function dashboardCacheKeyForUrl(rawUrl: string): Request {
 export async function handleDashboard(
   c: Context<AppBindings>,
 ): Promise<Response> {
+  const reqCacheControl = c.req.header("cache-control")?.toLowerCase() ?? "";
+  const bypassCache =
+    reqCacheControl.includes("no-store") ||
+    reqCacheControl.includes("no-cache");
   const edgeCache = c.get("edgeCache");
   const cacheKey = edgeCache ? dashboardCacheKeyForUrl(c.req.url) : null;
-  if (edgeCache && cacheKey) {
+  if (edgeCache && cacheKey && !bypassCache) {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
       return cached;
@@ -35,7 +39,7 @@ export async function handleDashboard(
   }
 
   const config = c.get("config");
-  const db = c.get("readDb");
+  const db = bypassCache ? c.get("db") : c.get("readDb");
   const [cache, owners, prs, paths] = await Promise.all([
     cacheStats(db),
     listOwnerSummaries(db, config.ownersByName.values()),

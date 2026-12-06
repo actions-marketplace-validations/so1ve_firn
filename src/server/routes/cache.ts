@@ -42,6 +42,29 @@ function narInfoCacheKeyForUrl(rawUrl: string): Request {
   return new Request(`${url.origin}${url.pathname}`, { method: "GET" });
 }
 
+function scheduleAccessTouch(
+  c: Context<AppBindings>,
+  storePathId: number,
+  lastAccessedAt: number,
+): void {
+  const now = unixNow();
+  if (now - lastAccessedAt < TOUCH_THROTTLE_SECONDS) {
+    return;
+  }
+  c.get("waitUntil")(
+    touchAccessedThrottled(c.get("db"), storePathId, now).catch(
+      (error: unknown) => {
+        if (!isDatabaseOverloadedError(error)) {
+          log.warn("failed to update last_accessed_at", {
+            id: storePathId,
+            error: errorMessage(error),
+          });
+        }
+      },
+    ),
+  );
+}
+
 function prScopeFromParams(c: Context<AppBindings>): string {
   const { owner, repo, prNumber } = parsePrParams(c, 404);
 
@@ -77,21 +100,7 @@ async function serveNarInfo(
     return c.text("narinfo not found", 404, { "Cache-Control": "no-store" });
   }
 
-  const now = unixNow();
-  if (now - stored.lastAccessedAt >= TOUCH_THROTTLE_SECONDS) {
-    c.get("waitUntil")(
-      touchAccessedThrottled(c.get("db"), stored.id, now).catch(
-        (error: unknown) => {
-          if (!isDatabaseOverloadedError(error)) {
-            log.warn("failed to update last_accessed_at", {
-              id: stored.id,
-              error: errorMessage(error),
-            });
-          }
-        },
-      ),
-    );
-  }
+  scheduleAccessTouch(c, stored.id, stored.lastAccessedAt);
 
   const response = textResponse(
     renderNarInfo({
@@ -135,6 +144,7 @@ async function serveNar(
   if (!blob) {
     return c.text("nar blob not found", 404);
   }
+  scheduleAccessTouch(c, blob.storePathId, blob.lastAccessedAt);
 
   const config = c.get("config");
   const oci = new OciClient(config.registryUrl);

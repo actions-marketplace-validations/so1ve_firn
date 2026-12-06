@@ -947,6 +947,20 @@ describe("firn worker", () => {
     expect((await callWorker("/api/v1/public/paths?owner=nobody")).status).toBe(
       400,
     );
+
+    // Admin UI refreshOverview sends Cache-Control: no-store to bypass & refresh edge cache.
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      "/nix/store/cccccccccccccccccccccccccccccccc-after-cache",
+      "after-cache-nar",
+    );
+    const refreshedDash = await callWorker("/", {
+      headers: { "Cache-Control": "no-store" },
+    });
+
+    expect(refreshedDash.status).toBe(200);
+    await expect(refreshedDash.text()).resolves.toContain("after-cache");
   });
 
   it("retries OCI manifest pushes on GHCR 429 rate limits", async () => {
@@ -1718,5 +1732,54 @@ describe("firn worker", () => {
     await runScheduled();
 
     expect(versionsListCalls).toBe(3);
+  });
+
+  it("touches stale last_accessed_at on NAR download, rejects non-numeric PR params, and rejects identical signing key material", async () => {
+    const mainJwt = await issueOidcJwt({});
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const { blobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      `/nix/store/${hash}-nar-touch`,
+      "nar-touch-payload",
+    );
+
+    // Backdate last_accessed_at so a direct /nar/*.nar.zst download (without .narinfo lookup) triggers touch.
+    await d1Adapter(env.DB).run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
+      [hash],
+    );
+
+    const narRes = await callWorker(`/nar/${blobHex}.nar.zst`);
+
+    expect(narRes.status).toBe(302);
+
+    const updated = await d1Adapter(env.DB).first<{ last_accessed_at: number }>(
+      "SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1",
+      [hash],
+    );
+
+    expect(updated!.last_accessed_at).toBeGreaterThan(100);
+
+    // Non-numeric PR suffixes must not coerce to a valid PR number.
+    expect(
+      (await callWorker("/pr/so1ve/latchshot/12a/nix-cache-info")).status,
+    ).toBe(404);
+    expect(
+      (await callAdmin("/api/v1/admin/prs/so1ve/latchshot/12a", "DELETE"))
+        .status,
+    ).toBe(400);
+
+    // Same Ed25519 key material with a different key name must still be rejected.
+    const rawSecret = mainKey
+      .secretString()
+      .slice(mainKey.secretString().indexOf(":") + 1);
+
+    await expect(
+      loadConfig({
+        ...testEnv,
+        PR_SIGNING_KEY: `cache.so1ve.dev-pr-renamed:${rawSecret}`,
+      }),
+    ).rejects.toThrow(/distinct signing keys/);
   });
 });
