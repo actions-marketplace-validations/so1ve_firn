@@ -309,7 +309,8 @@ export function getBlobForDownload(
      WHERE b.blob_digest = ?1
        AND EXISTS (
          SELECT 1 FROM store_paths sp
-         WHERE sp.blob_id = b.id AND ${isMain ? "sp.scope = 'main'" : "sp.scope IN (?2, 'main')"}
+         -- Unary + disqualifies scope indexes so SQLite always probes idx_store_paths_blob_id(blob_id)
+         WHERE sp.blob_id = b.id AND ${isMain ? "+sp.scope = 'main'" : "+sp.scope IN (?2, 'main')"}
        )
      LIMIT 1`,
     isMain ? [blobDigest] : [blobDigest, scope],

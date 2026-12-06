@@ -35,6 +35,7 @@ import {
   deleteStorePaths,
   evictExpiredPrScopes,
   evictStaleMainPaths,
+  getBlobForDownload,
   getNarInfo,
   listStorePaths,
   listUnreferencedBlobs,
@@ -1443,6 +1444,48 @@ describe("portable Firn server & database adapters", () => {
       await expect(evictStaleMainPaths(trackedDb, 1001, false)).resolves.toBe(
         3,
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps hot queries on selective indexes without ANALYZE statistics", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      await applyMigrations(db);
+
+      const capturedPlans: string[] = [];
+      const inspectDb: typeof db = {
+        async first(sql, params) {
+          const rows = await db.all<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${sql}`,
+            params,
+          );
+          capturedPlans.push(rows.map((r) => r.detail).join("\n"));
+
+          return db.first(sql, params);
+        },
+        all: (...args) => db.all(...args),
+        run: (...args) => db.run(...args),
+        batch: (...args) => db.batch(...args),
+        close: () => db.close(),
+      };
+
+      // Exercise the real production getBlobForDownload SQL for both main and PR scopes.
+      await getBlobForDownload(inspectDb, MAIN_SCOPE, "0".repeat(64));
+      await getBlobForDownload(
+        inspectDb,
+        prScope("so1ve", "demo", 1),
+        "0".repeat(64),
+      );
+
+      expect(capturedPlans).toHaveLength(2);
+
+      for (const plan of capturedPlans) {
+        expect(plan).toContain("idx_blobs_digest");
+        expect(plan).toContain("idx_store_paths_blob_id");
+        expect(plan).not.toContain("idx_store_paths_scope_accessed");
+      }
     } finally {
       db.close();
     }
