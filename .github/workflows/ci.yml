@@ -34,4 +34,32 @@ jobs:
           extra_nix_config: accept-flake-config = true
       - run: nix fmt -- --ci
       - run: nix flake check --all-systems
-      - run: nix build .#default --no-link
+
+  nix-build:
+    name: Nix Build (${{ matrix.system }})
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: accept-flake-config = true
+      - uses: ./
+        with:
+          server: https://cache.so1ve.dev
+      - run: >-
+          nix build
+          ".#packages.${{ matrix.system }}.default"
+          --print-build-logs
+          --print-out-paths >> "$FIRN_PATHS_FILE"
