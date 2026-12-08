@@ -22,6 +22,10 @@ inputs:
     description: Push newly built Nix store paths after the job completes
     required: false
     default: "true"
+  push-on-failure:
+    description: Push built Nix store paths even when the job fails
+    required: false
+    default: "false"
   paths:
     description: Optional newline- or whitespace-separated Nix store paths (or result symlinks) to push instead of scanning /nix/store
     required: false
@@ -55,4 +59,4 @@ runs:
   using: node24
   main: action/dist/main.mjs
   post: action/dist/post.mjs
-  post-if: success()
+  post-if: success() || (failure() && inputs.push-on-failure == 'true')

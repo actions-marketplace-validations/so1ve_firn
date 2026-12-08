@@ -284,6 +284,9 @@ steps:
 - **Zero-config fallback**: if no explicit paths are recorded, Firn diffs
   `/nix/store` and automatically drops unreferenced fixed-output derivations
   (FODs) and store-copied source files.
+- **Partial-failure uploads**: pass `push-on-failure: "true"` to upload any
+  paths recorded in `$FIRN_PATHS_FILE` (or built in `/nix/store`) even when a
+  multi-target job fails.
 - Refs listed in `main_refs` (default `refs/heads/main`) push to the main cache.
   Pushes from other branches skip cache upload gracefully.
 - Internal `pull_request` jobs pull from and push to
