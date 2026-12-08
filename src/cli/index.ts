@@ -1,9 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 
-import { completionsPlugin } from "@clerc/plugin-completions";
+import { completions } from "@clerc/plugin-completions";
 import type { Logger, Theme } from "clerc";
-import { ClercError, Complete, Types, clerc } from "clerc";
+import {
+  ClercError,
+  Complete,
+  Types,
+  cli,
+  command,
+  exclusive,
+  group,
+  middleware,
+} from "clerc";
 
 import manifest from "../../package.json" with { type: "json" };
 import { runDatabaseMigrations, startNodeServer } from "../entry/node.ts";
@@ -37,14 +46,7 @@ const serverFlag = {
   placeholder: "<url>",
   env: "FIRN_SERVER",
   required: true,
-  group: "auth",
   description: "Base URL of the Firn server",
-} as const;
-
-const jsonFlag = {
-  type: Boolean,
-  group: "output",
-  description: "Output raw JSON",
 } as const;
 
 const styledCount = (
@@ -97,46 +99,79 @@ async function drainGc(
   }
 }
 
-const cli = clerc({
-  name: "firn",
-  description: manifest.description,
-  version: manifest.version,
-  examples: [
-    ["$ firn push ./result", "Push a build output and its closure"],
-    [
-      "$ nix build --print-out-paths | firn push --stdin",
-      "Push build outputs piped from stdin",
-    ],
-    ["$ firn status", "Show cache keys, usage, and GC-blocked blobs"],
-    ["$ firn pr ls", "List active PR overlays and remaining TTL"],
-    ["$ firn serve --host 0.0.0.0 --port 8787", "Run a self-hosted server"],
-  ],
-  notes: [
-    "Environment variables:",
-    "  FIRN_SERVER       Base URL of the Firn server",
-    "  FIRN_TOKEN        Static Bearer token for manual pushes",
-    "  FIRN_OWNER        GitHub owner name for manual pushes",
-    "  FIRN_ADMIN_TOKEN  Admin Bearer token for status / ls / pr / gc",
-  ],
-})
-  .groups({
-    commands: {
-      cache: "Cache",
-      admin: "Administration",
-      server: "Server",
+const jsonMiddleware = middleware({
+  flags: group("Output", {
+    json: {
+      type: Boolean,
+      description: "Output raw JSON",
     },
-    flags: {
-      auth: "Authentication",
-      filter: "Filters",
-      output: "Output",
-      database: "Database",
+  }),
+});
+
+const adminMiddleware = middleware({
+  flags: group("Authentication", {
+    server: serverFlag,
+    token: {
+      type: nonEmptyString,
+      placeholder: "<token>",
+      env: "FIRN_ADMIN_TOKEN",
+      required: true,
+      description: "Admin Bearer token",
     },
-  })
-  .use(completionsPlugin());
+  }),
+  setup(ctx) {
+    const baseUrl = stripTrailingSlash(ctx.flags.server);
+    const { token } = ctx.flags;
 
-const cache = cli.scope({ group: "cache" });
+    return {
+      adminRequest: async <T>(method: string, apiPath: string): Promise<T> => {
+        const url = `${baseUrl}${apiPath}`;
+        const response = await fetch(url, {
+          method,
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok) {
+          throw new ClercError(
+            `Admin request ${method} ${apiPath} failed (${response.status})`,
+            {
+              code: "ERR_ADMIN_REQUEST",
+              detail: await readBody(response),
+              hints:
+                response.status === 401 || response.status === 403
+                  ? [
+                      "Check --token / FIRN_ADMIN_TOKEN against the server's ADMIN_TOKEN",
+                    ]
+                  : [`Verify the Firn server is reachable at ${baseUrl}`],
+            },
+          );
+        }
 
-cache.command("push [paths...]", {
+        return await response.json();
+      },
+    };
+  },
+});
+
+const serverMiddleware = middleware({
+  flags: group("Database", {
+    db: {
+      type: nonEmptyString,
+      placeholder: "<path>",
+      env: "FIRN_DB_PATH",
+      default: "./firn.db",
+      complete: Complete.file(),
+      description: "Local SQLite database path",
+    },
+    libsqlUrl: {
+      type: nonEmptyString,
+      placeholder: "<url>",
+      env: "LIBSQL_URL",
+      description: "Remote Turso/libSQL URL (overrides --db)",
+    },
+  }),
+});
+
+const pushCommand = command("push [paths...]", {
   description: "Push Nix store paths and their closures to a Firn server",
   args: {
     paths: {
@@ -144,66 +179,76 @@ cache.command("push [paths...]", {
       complete: Complete.file(),
     },
   },
-  flags: {
-    server: serverFlag,
-    owner: {
-      type: nonEmptyString,
-      placeholder: "<name>",
-      env: "FIRN_OWNER",
-      group: "auth",
-      description: "GitHub owner name",
-    },
-    token: {
-      type: nonEmptyString,
-      placeholder: "<token>",
-      env: "FIRN_TOKEN",
-      group: "auth",
-      description: "Manual push Bearer token",
-    },
-    stdin: {
-      type: Boolean,
-      description: "Read newline-separated store paths from stdin",
-    },
-    includeUpstream: {
-      type: Boolean,
-      description: "Upload paths even if signed by cache.nixos.org",
-    },
-    excludeFods: {
-      type: Boolean,
-      description:
-        "Skip unreferenced fixed-output derivations (FODs) and copied store sources",
-    },
-    skipSignedBy: {
-      type: nonEmptyString,
-      placeholder: "<prefix>",
-      multiple: true,
-      unique: true,
-      default: ["cache.nixos.org-1:"],
-      complete: Complete.list([
-        {
-          value: "cache.nixos.org-1:",
-          description: "Official NixOS binary cache",
-        },
-      ]),
-      description: "Signature key prefix to skip (repeatable)",
-    },
-    jobs: {
-      type: Types.Integer({ min: 1 }),
-      default: 4,
-      description: "Concurrent NAR uploads",
-    },
-    zstdLevel: {
-      type: Types.Integer({ min: 1, max: 22 }),
-      default: 3,
-      description: "Zstandard compression level",
-    },
-  },
-  rules: (r) => [
-    r.atLeastOne([r.arg("paths"), r.flag("stdin")], {
-      hints: ["pass one or more <paths...> or use '--stdin'"],
+  flags: [
+    group("Authentication", {
+      server: serverFlag,
+      owner: {
+        type: nonEmptyString,
+        placeholder: "<name>",
+        env: "FIRN_OWNER",
+        description: "GitHub owner name",
+      },
+      token: {
+        type: nonEmptyString,
+        placeholder: "<token>",
+        env: "FIRN_TOKEN",
+        description: "Manual push Bearer token",
+      },
     }),
-    r.exclusive(r.flag("includeUpstream"), r.flag("skipSignedBy")),
+    {
+      stdin: {
+        type: Boolean,
+        description: "Read newline-separated store paths from stdin",
+      },
+      excludeFods: {
+        type: Boolean,
+        description:
+          "Skip unreferenced fixed-output derivations (FODs) and copied store sources",
+      },
+      jobs: {
+        type: Types.Integer({ min: 1 }),
+        default: 4,
+        description: "Concurrent NAR uploads",
+      },
+      zstdLevel: {
+        type: Types.Integer({ min: 1, max: 22 }),
+        default: 3,
+        description: "Zstandard compression level",
+      },
+    },
+    exclusive(
+      {
+        includeUpstream: {
+          type: Boolean,
+          description: "Upload paths even if signed by cache.nixos.org",
+        },
+      },
+      {
+        skipSignedBy: {
+          type: nonEmptyString,
+          placeholder: "<prefix>",
+          multiple: true,
+          unique: true,
+          default: ["cache.nixos.org-1:"],
+          complete: Complete.list([
+            {
+              value: "cache.nixos.org-1:",
+              description: "Official NixOS binary cache",
+            },
+          ]),
+          description: "Signature key prefix to skip (repeatable)",
+        },
+      },
+    ),
   ],
+  check: ({ args, flags }) => {
+    if (args.paths.length === 0 && !flags.stdin) {
+      return {
+        message: "at least one of <paths...> or '--stdin' is required",
+        hints: ["pass one or more <paths...> or use '--stdin'"],
+      };
+    }
+  },
   async run(ctx) {
     await runPush({
       server: ctx.flags.server,
@@ -220,7 +265,7 @@ cache.command("push [paths...]", {
   },
 });
 
-cache.command("keygen <name>", {
+const keygenCommand = command("keygen <name>", {
   description: "Generate a Nix Ed25519 signing key pair",
   args: {
     name: {
@@ -264,56 +309,9 @@ cache.command("keygen <name>", {
   },
 });
 
-const admin = cli
-  .scope({ group: "admin" })
-  .flags({
-    server: serverFlag,
-    token: {
-      type: nonEmptyString,
-      placeholder: "<token>",
-      env: "FIRN_ADMIN_TOKEN",
-      required: true,
-      group: "auth",
-      description: "Admin Bearer token",
-    },
-  })
-  .middleware((ctx, next) => {
-    const baseUrl = stripTrailingSlash(ctx.flags.server);
-    const { token } = ctx.flags;
-
-    return next({
-      adminRequest: async <T>(method: string, apiPath: string): Promise<T> => {
-        const url = `${baseUrl}${apiPath}`;
-        const response = await fetch(url, {
-          method,
-          headers: { Authorization: `Bearer ${token}` },
-          signal: ctx.signal,
-        });
-        if (!response.ok) {
-          throw new ClercError(
-            `Admin request ${method} ${apiPath} failed (${response.status})`,
-            {
-              code: "ERR_ADMIN_REQUEST",
-              detail: await readBody(response),
-              hints:
-                response.status === 401 || response.status === 403
-                  ? [
-                      "Check --token / FIRN_ADMIN_TOKEN against the server's ADMIN_TOKEN",
-                    ]
-                  : [`Verify the Firn server is reachable at ${baseUrl}`],
-            },
-          );
-        }
-
-        return await response.json();
-      },
-    });
-  });
-
-const adminJson = admin.scope().flags({ json: jsonFlag });
-
-adminJson.command("status", {
+const statusCommand = command("status", {
   description: "Show cache keys, usage, and GC-blocked blobs",
+  use: [adminMiddleware, jsonMiddleware],
   async run(ctx) {
     const { theme } = ctx.log;
     const data = await ctx.state.adminRequest<AdminStatusResponse>(
@@ -410,19 +408,18 @@ adminJson.command("status", {
   },
 });
 
-adminJson.command("ls", {
+const lsCommand = command("ls", {
   description: "List cached store paths ordered by recent access",
-  flags: {
+  use: [adminMiddleware, jsonMiddleware],
+  flags: group("Filters", {
     owner: {
       type: nonEmptyString,
       placeholder: "<name>",
-      group: "filter",
       description: "Filter by GitHub owner",
     },
     scope: {
       type: nonEmptyString,
       placeholder: "<scope>",
-      group: "filter",
       complete: Complete.list([
         { value: "main", description: "Main branch cache" },
       ]),
@@ -432,16 +429,14 @@ adminJson.command("ls", {
       type: nonEmptyString,
       placeholder: "<text>",
       short: "q",
-      group: "filter",
       description: "Filter store paths by substring",
     },
     limit: {
       type: Types.Integer({ min: 1, max: 500 }),
       default: 50,
-      group: "filter",
       description: "Maximum rows to return",
     },
-  },
+  }),
   async run(ctx) {
     const { theme } = ctx.log;
     const params = new URLSearchParams({ limit: String(ctx.flags.limit) });
@@ -510,21 +505,16 @@ adminJson.command("ls", {
   },
 });
 
-const pr = admin.subcommand("pr", {
-  description: "Inspect and manage PR cache overlays",
-});
-
-pr.command("ls", {
+const prLsCommand = command("ls", {
   description: "List active PR overlays and remaining TTL",
-  flags: {
+  use: [adminMiddleware, jsonMiddleware],
+  flags: group("Filters", {
     owner: {
       type: nonEmptyString,
       placeholder: "<name>",
-      group: "filter",
       description: "Filter by GitHub owner",
     },
-    json: jsonFlag,
-  },
+  }),
   async run(ctx) {
     const { theme } = ctx.log;
     const prsPath = `/api/v1/admin/prs${ctx.flags.owner ? `?owner=${encodeURIComponent(ctx.flags.owner)}` : ""}`;
@@ -601,8 +591,9 @@ pr.command("ls", {
   },
 });
 
-pr.command("rm <owner> <repo> <number>", {
+const prRmCommand = command("rm <owner> <repo> <number>", {
   description: "Delete a PR overlay immediately",
+  use: [adminMiddleware],
   args: {
     owner: { type: nonEmptyString, description: "GitHub owner name" },
     repo: { type: nonEmptyString, description: "Repository name" },
@@ -626,8 +617,14 @@ pr.command("rm <owner> <repo> <number>", {
   },
 });
 
-adminJson.command("gc", {
+const prCommand = command("pr", {
+  description: "Inspect and manage PR cache overlays",
+  commands: [prLsCommand, prRmCommand],
+});
+
+const gcCommand = command("gc", {
   description: "Trigger garbage collection (auto-drains until complete)",
+  use: [adminMiddleware, jsonMiddleware],
   flags: {
     dryRun: {
       type: Boolean,
@@ -636,29 +633,27 @@ adminJson.command("gc", {
   },
   async run(ctx) {
     const { theme } = ctx.log;
-    const spinner = ctx.flags.json
-      ? null
-      : ctx.log.spinner({ signal: ctx.signal });
-    spinner?.start(
-      ctx.flags.dryRun
-        ? "Running garbage collection dry-run..."
-        : "Running garbage collection...",
-    );
+    const result = ctx.flags.json
+      ? await drainGc(ctx.state.adminRequest, ctx.flags.dryRun)
+      : await ctx.log.task(
+          ctx.flags.dryRun
+            ? "Running garbage collection dry-run..."
+            : "Running garbage collection...",
+          async (spinner) => {
+            const drained = await drainGc(
+              ctx.state.adminRequest,
+              ctx.flags.dryRun,
+              (rounds, total, added) => {
+                spinner.message(
+                  `round ${rounds}: ${total} blobs deleted (+${added})`,
+                );
+              },
+            );
+            spinner.clear();
 
-    let result: { report: GcReport; rounds: number };
-    try {
-      result = await drainGc(
-        ctx.state.adminRequest,
-        ctx.flags.dryRun,
-        (rounds, total, added) => {
-          spinner?.message(
-            `round ${rounds}: ${total} blobs deleted (+${added})`,
-          );
-        },
-      );
-    } finally {
-      spinner?.clear();
-    }
+            return drained;
+          },
+        );
 
     const { report, rounds } = result;
     if (ctx.flags.json) {
@@ -712,27 +707,9 @@ adminJson.command("gc", {
   },
 });
 
-const server = cli.scope({ group: "server" }).flags({
-  db: {
-    type: nonEmptyString,
-    placeholder: "<path>",
-    env: "FIRN_DB_PATH",
-    default: "./firn.db",
-    group: "database",
-    complete: Complete.file(),
-    description: "Local SQLite database path",
-  },
-  libsqlUrl: {
-    type: nonEmptyString,
-    placeholder: "<url>",
-    env: "LIBSQL_URL",
-    group: "database",
-    description: "Remote Turso/libSQL URL (overrides --db)",
-  },
-});
-
-server.command("serve", {
+const serveCommand = command("serve", {
   description: "Run a self-hosted Firn server (Node SQLite or libSQL)",
+  use: [serverMiddleware],
   flags: {
     host: {
       type: nonEmptyString,
@@ -764,32 +741,29 @@ server.command("serve", {
       env: { ...ctx.terminal.env },
     });
 
-    const { signal } = ctx;
-    if (!signal) {
-      return;
-    }
-
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) {
-        resolve();
-      } else {
-        signal.addEventListener("abort", () => resolve(), { once: true });
+    const shutdownSignal = await new Promise<NodeJS.Signals>((resolve) => {
+      function onSignal(signal: NodeJS.Signals) {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+        resolve(signal);
       }
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
     });
 
     ctx.terminal.stdout(
       JSON.stringify({
         message: "shutting down firn server",
-        reason:
-          signal.reason instanceof Error ? signal.reason.message : "aborted",
+        reason: shutdownSignal,
       }),
     );
     await running.close();
   },
 });
 
-server.command("migrate", {
+const migrateCommand = command("migrate", {
   description: "Apply SQL migrations to a SQLite or Turso/libSQL database",
+  use: [serverMiddleware],
   async run(ctx) {
     const { applied, storage } = await runDatabaseMigrations({
       dbPath: ctx.flags.db,
@@ -807,4 +781,33 @@ server.command("migrate", {
   },
 });
 
-await cli.runMain();
+const firn = cli({
+  name: "firn",
+  description: manifest.description,
+  version: manifest.version,
+  examples: [
+    ["$ firn push ./result", "Push a build output and its closure"],
+    [
+      "$ nix build --print-out-paths | firn push --stdin",
+      "Push build outputs piped from stdin",
+    ],
+    ["$ firn status", "Show cache keys, usage, and GC-blocked blobs"],
+    ["$ firn pr ls", "List active PR overlays and remaining TTL"],
+    ["$ firn serve --host 0.0.0.0 --port 8787", "Run a self-hosted server"],
+  ],
+  notes: [
+    "Environment variables:",
+    "  FIRN_SERVER       Base URL of the Firn server",
+    "  FIRN_TOKEN        Static Bearer token for manual pushes",
+    "  FIRN_OWNER        GitHub owner name for manual pushes",
+    "  FIRN_ADMIN_TOKEN  Admin Bearer token for status / ls / pr / gc",
+  ],
+  commands: [
+    group("Cache", [pushCommand, keygenCommand]),
+    group("Administration", [statusCommand, lsCommand, prCommand, gcCommand]),
+    group("Server", [serveCommand, migrateCommand]),
+    completions(),
+  ],
+});
+
+await firn.runMain();
