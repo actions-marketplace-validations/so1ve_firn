@@ -26,11 +26,11 @@ export const col = <T>(
 export function formatStorePath(theme: Theme, storePath: string): string {
   const { hash, name } = splitStorePath(storePath);
   if (!hash) {
-    return storePath;
+    return theme.bold(theme.accent(storePath));
   }
   const prefix = storePath.startsWith("/nix/store/") ? "/nix/store/" : "";
 
-  return `${theme.muted(`${prefix}${hash}-`)}${name}`;
+  return `${theme.muted(`${prefix}${hash}-`)}${theme.bold(theme.accent(name))}`;
 }
 
 export const formatScope = (theme: Theme, scope: string): string =>
