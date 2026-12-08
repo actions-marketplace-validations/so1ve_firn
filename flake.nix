@@ -47,7 +47,7 @@
             inherit (finalAttrs) pname version src;
             fetcherVersion = 5;
             pnpmInstallFlags = [ "--prod" ];
-            hash = "sha256-A21+OILzwZwDQxo6S5g+yCrVrnR4/LAVmDxJFbmuXs4=";
+            hash = "sha256-CBT/RZF8UJCRfZIo2rRFjeBsPAs9tzoeuS2ymXoSyY4=";
           };
 
           pnpmInstallFlags = [ "--prod" ];
