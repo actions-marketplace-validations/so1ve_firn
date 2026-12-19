@@ -28,11 +28,10 @@ and include `inputs.firn.packages.${system}.default` in `environment.systemPacka
 
 ## Deploy (Cloudflare Workers + D1)
 
-Keep [wrangler.jsonc](wrangler.jsonc) unmodified so upstream binding and routing
-updates merge cleanly. Instance-specific values (`database_id`, custom domains,
-`PUBLIC_BASE_URL`, `OWNERS_JSON`) live in GitHub repository variables,
-Cloudflare dashboard variables (preserved via `keep_vars: true`), or a
-gitignored `wrangler.local.jsonc`.
+Keep [cloudflare.config.ts](cloudflare.config.ts) unmodified so upstream binding
+and routing updates merge cleanly. Instance-specific values (`FIRN_D1_DATABASE_ID`,
+`FIRN_CUSTOM_DOMAIN`, `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`) live in GitHub
+repository variables or a gitignored `.env.local` file.
 
 ### Fork + GitHub Actions (Recommended)
 
@@ -50,7 +49,7 @@ gitignored `wrangler.local.jsonc`.
      `FIRN_GC_MAX_SUBREQUESTS`, `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
 5. Configure the secrets below in the Cloudflare dashboard or via
-   `wrangler secret put`.
+   `cf workers secrets update`.
 
 To stay up to date in a fork or one-click clone, use **Sync fork** on GitHub or
 run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
@@ -60,11 +59,11 @@ run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/so1ve/firn)
 
 Cloudflare automatically provisions the D1 database (`DB`) and deploys the
-Worker. After the first deploy, set the variables and secrets below in the
-Cloudflare dashboard and set the Workers Builds deploy command to
-`pnpm run deploy` so future builds apply `migrations/` automatically.
+Worker. After the first deploy, set the `FIRN_*` build variables and runtime
+secrets below in the Cloudflare dashboard, and apply `migrations/` with
+`pnpm exec cf d1 migrations apply <your-d1-database-id>`.
 
-### Local CLI deploy (`wrangler.local.jsonc`)
+### Local CLI deploy (`.env.local`)
 
 #### 1. Generate signing keys
 
@@ -76,38 +75,35 @@ firn keygen cache.example.com-1 -s main.key -p main.pub
 firn keygen cache.example.com-pr-1 -s pr.key -p pr.pub
 ```
 
-#### 2. Create D1 and `wrangler.local.jsonc`
+#### 2. Create D1 and `.env.local`
 
 ```sh
-pnpm exec wrangler d1 create firn
+pnpm exec cf d1 create --name firn
 ```
 
-Create a gitignored `wrangler.local.jsonc` containing only your instance
-overrides:
+Create a gitignored `.env.local` containing only your instance overrides:
 
-```jsonc
-{
-  "d1_databases": [{ "binding": "DB", "database_id": "<your-d1-database-id>" }],
-  "routes": [{ "pattern": "cache.example.com", "custom_domain": true }],
-  "vars": {
-    "PUBLIC_BASE_URL": "https://cache.example.com",
-    "OWNERS_JSON": "[...]",
-  },
-}
+```dotenv
+FIRN_D1_DATABASE_ID=<your-d1-database-id>
+FIRN_CUSTOM_DOMAIN=cache.example.com
+FIRN_PUBLIC_BASE_URL=https://cache.example.com
+FIRN_OWNERS_JSON='[...]'
 ```
 
-Environment variables (`vars`):
+Environment variables (`vars` in runtime, configured via `FIRN_*` above):
 
-- `PUBLIC_BASE_URL`: public HTTPS URL of the cache (also used as the OIDC
-  audience).
-- `GC_PR_TTL_DAYS` / `GC_MAIN_LRU_DAYS`: PR expiry (default `3`) and
-  closure-safe main LRU (default `15`).
-- `GC_MAX_SUBREQUESTS`: max GitHub API subrequests per GC invocation (default
-  `40` for Cloudflare Workers Free plan; increase on Workers Paid plans, e.g.
-  `800`).
-- `GITHUB_APP_ID`: numeric GitHub App ID (optional; required for local manual
-  pushes and private GHCR package pull fallback).
-- `OWNERS_JSON`: JSON array of allowed GitHub users/orgs, for example:
+- `PUBLIC_BASE_URL` (`FIRN_PUBLIC_BASE_URL`): public HTTPS URL of the cache
+  (also used as the OIDC audience; defaults to `https://<first custom domain>`).
+- `GC_PR_TTL_DAYS` / `GC_MAIN_LRU_DAYS` (`FIRN_GC_PR_TTL_DAYS` /
+  `FIRN_GC_MAIN_LRU_DAYS`): PR expiry (default `3`) and closure-safe main LRU
+  (default `15`).
+- `GC_MAX_SUBREQUESTS` (`FIRN_GC_MAX_SUBREQUESTS`): max GitHub API subrequests
+  per GC invocation (default `40` for Cloudflare Workers Free plan; increase on
+  Workers Paid plans, e.g. `800`).
+- `GITHUB_APP_ID` (`FIRN_GITHUB_APP_ID`): numeric GitHub App ID (optional;
+  required for local manual pushes and private GHCR package pull fallback).
+- `OWNERS_JSON` (`FIRN_OWNERS_JSON`): JSON array of allowed GitHub users/orgs,
+  for example:
 
 ```json
 [
@@ -138,21 +134,21 @@ must also be listed in `allowed_repos`).
 > write** and **Pull requests: Read-only**, subscribe to `Pull request` events,
 > and point the webhook URL to `https://cache.example.com/api/v1/webhooks/github`.
 
-#### 3. Upload secrets and deploy
+#### 3. Apply migrations, deploy, and upload secrets
 
 See [.dev.vars.example](.dev.vars.example) for local development. In production,
-set secrets via Wrangler and deploy (`pnpm run deploy` applies D1 migrations and
-deploys the Worker):
+apply D1 migrations, deploy the Worker, and configure secrets via `cf`:
 
 ```sh
-pnpm exec wrangler secret put MAIN_SIGNING_KEY < main.key
-pnpm exec wrangler secret put PR_SIGNING_KEY < pr.key
-pnpm exec wrangler secret put GITHUB_PACKAGES_TOKEN
-pnpm exec wrangler secret put GITHUB_APP_PRIVATE_KEY < github-app.pem
-pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
-pnpm exec wrangler secret put MANUAL_TOKENS_JSON
-pnpm exec wrangler secret put ADMIN_TOKEN
+pnpm exec cf d1 migrations apply <your-d1-database-id>
 pnpm run deploy
+pnpm exec cf workers secrets update MAIN_SIGNING_KEY --worker firn --type secret_text < main.key
+pnpm exec cf workers secrets update PR_SIGNING_KEY --worker firn --type secret_text < pr.key
+pnpm exec cf workers secrets update GITHUB_PACKAGES_TOKEN --worker firn
+pnpm exec cf workers secrets update GITHUB_APP_PRIVATE_KEY --worker firn --type secret_text < github-app.pem
+pnpm exec cf workers secrets update GITHUB_WEBHOOK_SECRET --worker firn
+pnpm exec cf workers secrets update MANUAL_TOKENS_JSON --worker firn
+pnpm exec cf workers secrets update ADMIN_TOKEN --worker firn
 ```
 
 > **High-concurrency CI tip**: Enable **Read Replication** on the D1 database in

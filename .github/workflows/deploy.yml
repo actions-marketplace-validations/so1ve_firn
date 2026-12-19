@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       dry_run:
-        description: Run wrangler deploy --dry-run without applying remote migrations
+        description: Run cf deploy --dry-run without applying remote migrations
         required: false
         default: false
         type: boolean
@@ -60,11 +60,14 @@ jobs:
           FIRN_GC_CRON: ${{ vars.FIRN_GC_CRON }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
-            pnpm run deploy -- --dry-run
+            pnpm exec cf deploy --dry-run
             exit 0
           fi
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets before deploying."
             exit 1
           fi
-          pnpm run deploy
+          if [ -n "$FIRN_D1_DATABASE_ID" ]; then
+            pnpm exec cf d1 migrations apply "$FIRN_D1_DATABASE_ID"
+          fi
+          pnpm exec cf deploy
