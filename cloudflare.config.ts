@@ -6,10 +6,13 @@ import { parseEnv } from "node:util";
 import type { CloudflareConfig } from "cf/config";
 import { bindings, defineConfig, triggers } from "cf/config";
 
+import { resolveLibsqlEndpoint } from "./src/server/db/libsql.ts";
+
 export interface FirnDeployEnv {
   FIRN_WORKER_NAME?: string;
   FIRN_D1_DATABASE_NAME?: string;
   FIRN_D1_DATABASE_ID?: string;
+  FIRN_LIBSQL_URL?: string;
   FIRN_CUSTOM_DOMAIN?: string;
   FIRN_PUBLIC_BASE_URL?: string;
   FIRN_OWNERS_JSON?: string;
@@ -18,6 +21,8 @@ export interface FirnDeployEnv {
   FIRN_GC_MAIN_LRU_DAYS?: string;
   FIRN_GC_MAX_SUBREQUESTS?: string;
   FIRN_GC_CRON?: string;
+  FIRN_TOUCH_THROTTLE_SECONDS?: string;
+  FIRN_MAIN_NARINFO_MAX_AGE?: string;
 }
 
 export const LOCAL_D1_DATABASE_ID = "00000000-0000-4000-8000-000000000001";
@@ -46,11 +51,26 @@ function readLocalEnvFiles(dir: string): Record<string, string | undefined> {
 
 export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
   const workerName = env.FIRN_WORKER_NAME?.trim() || "firn";
-  const databaseName = env.FIRN_D1_DATABASE_NAME?.trim() || "firn";
-  const databaseId =
-    mode === "development"
-      ? LOCAL_D1_DATABASE_ID
-      : env.FIRN_D1_DATABASE_ID?.trim();
+  const d1Name = env.FIRN_D1_DATABASE_NAME?.trim();
+  const d1Id = env.FIRN_D1_DATABASE_ID?.trim();
+  const explicitD1 = Boolean(d1Name || d1Id);
+  const firnLibsqlUrl = env.FIRN_LIBSQL_URL?.trim();
+
+  if (firnLibsqlUrl) {
+    if (resolveLibsqlEndpoint(firnLibsqlUrl).authToken !== undefined) {
+      throw new Error(
+        "FIRN_LIBSQL_URL must not embed credentials; pass tokens via LIBSQL_AUTH_TOKEN instead of plaintext Worker vars",
+      );
+    }
+    if (explicitD1) {
+      throw new Error(
+        "Configure either D1 (FIRN_D1_DATABASE_ID / FIRN_D1_DATABASE_NAME) or libSQL (FIRN_LIBSQL_URL), not both",
+      );
+    }
+  }
+
+  const databaseName = d1Name || "firn";
+  const databaseId = mode === "development" ? LOCAL_D1_DATABASE_ID : d1Id;
   const domains = (env.FIRN_CUSTOM_DOMAIN ?? "")
     .split(",")
     .map(normalizeDomain)
@@ -63,6 +83,8 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
   const gcPrTtlDays = env.FIRN_GC_PR_TTL_DAYS?.trim();
   const gcMainLruDays = env.FIRN_GC_MAIN_LRU_DAYS?.trim();
   const gcMaxSubrequests = env.FIRN_GC_MAX_SUBREQUESTS?.trim();
+  const touchThrottleSeconds = env.FIRN_TOUCH_THROTTLE_SECONDS?.trim();
+  const mainNarinfoMaxAge = env.FIRN_MAIN_NARINFO_MAX_AGE?.trim();
   const gcCron = env.FIRN_GC_CRON?.trim() || DEFAULT_GC_CRON;
 
   return {
@@ -85,11 +107,16 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
       },
       triggers: [triggers.scheduled({ schedule: gcCron })],
       env: {
-        DB: bindings.d1(
-          databaseId
-            ? { name: databaseName, id: databaseId }
-            : { name: databaseName },
-        ),
+        ...(firnLibsqlUrl
+          ? {}
+          : {
+              DB: bindings.d1(
+                databaseId
+                  ? { name: databaseName, id: databaseId }
+                  : { name: databaseName },
+              ),
+            }),
+        ...(firnLibsqlUrl ? { LIBSQL_URL: bindings.text(firnLibsqlUrl) } : {}),
         ...(publicBaseUrl
           ? { PUBLIC_BASE_URL: bindings.text(publicBaseUrl) }
           : {}),
@@ -102,6 +129,12 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
         ...(gcMaxSubrequests
           ? { GC_MAX_SUBREQUESTS: bindings.text(gcMaxSubrequests) }
           : {}),
+        ...(touchThrottleSeconds
+          ? { TOUCH_THROTTLE_SECONDS: bindings.text(touchThrottleSeconds) }
+          : {}),
+        ...(mainNarinfoMaxAge
+          ? { MAIN_NARINFO_MAX_AGE: bindings.text(mainNarinfoMaxAge) }
+          : {}),
       },
     },
   } satisfies CloudflareConfig;
@@ -110,7 +143,7 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
 export default defineConfig((ctx) => {
   const env: FirnDeployEnv =
     ctx.mode === "test"
-      ? process.env
+      ? {}
       : { ...readLocalEnvFiles(import.meta.dirname), ...process.env };
 
   return buildFirnConfig(env, ctx.mode);

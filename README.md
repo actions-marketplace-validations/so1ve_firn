@@ -26,7 +26,7 @@ nix shell github:so1ve/firn
 In a NixOS or Home Manager flake, add `inputs.firn.url = "github:so1ve/firn"`
 and include `inputs.firn.packages.${system}.default` in `environment.systemPackages`.
 
-## Deploy (Cloudflare Workers + D1)
+## Deploy (Cloudflare Workers + D1 / libSQL)
 
 Keep [cloudflare.config.ts](cloudflare.config.ts) unmodified so upstream binding
 and routing updates merge cleanly. Instance-specific values (`FIRN_D1_DATABASE_ID`,
@@ -45,11 +45,21 @@ repository variables or a gitignored `.env.local` file.
    - `FIRN_D1_DATABASE_ID` = `<your-d1-database-id>`
    - Optional: `FIRN_CUSTOM_DOMAIN` (e.g. `cache.example.com`),
      `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`, `FIRN_GITHUB_APP_ID`,
-     `FIRN_GC_PR_TTL_DAYS`, `FIRN_GC_MAIN_LRU_DAYS`,
-     `FIRN_GC_MAX_SUBREQUESTS`, `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`
+     `FIRN_GC_PR_TTL_DAYS`, `FIRN_GC_MAIN_LRU_DAYS`, `FIRN_GC_MAX_SUBREQUESTS`,
+     `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`,
+     `FIRN_LIBSQL_URL`, `FIRN_MAIN_NARINFO_MAX_AGE`,
+     `FIRN_TOUCH_THROTTLE_SECONDS`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
 5. Configure the secrets below in the Cloudflare dashboard or via
    `cf workers secrets update`.
+
+> **Turso / libSQL (`sqld` / `libsql-server`) instead of D1**: Skip D1 creation,
+> set repository variable `FIRN_LIBSQL_URL` (without embedded credentials) and
+> repository secret `LIBSQL_AUTH_TOKEN` (if required) instead of
+> `FIRN_D1_DATABASE_ID` ([cloudflare.config.ts](cloudflare.config.ts) omits the
+> D1 binding and [.github/workflows/deploy.yml](.github/workflows/deploy.yml)
+> applies `migrations/` over Hrana HTTP), and upload `LIBSQL_AUTH_TOKEN` as a
+> Worker secret.
 
 To stay up to date in a fork or one-click clone, use **Sync fork** on GitHub or
 run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
@@ -90,6 +100,11 @@ FIRN_PUBLIC_BASE_URL=https://cache.example.com
 FIRN_OWNERS_JSON='[...]'
 ```
 
+To use Turso or any libSQL / Hrana HTTP service (`sqld` / `libsql-server`)
+instead of D1, skip `cf d1 create`, set `FIRN_LIBSQL_URL` in `.env.local`
+instead of `FIRN_D1_DATABASE_ID`, and upload `LIBSQL_AUTH_TOKEN` (if required)
+as a Worker secret in step 3.
+
 Environment variables (`vars` in runtime, configured via `FIRN_*` above):
 
 - `PUBLIC_BASE_URL` (`FIRN_PUBLIC_BASE_URL`): public HTTPS URL of the cache
@@ -98,8 +113,14 @@ Environment variables (`vars` in runtime, configured via `FIRN_*` above):
   `FIRN_GC_MAIN_LRU_DAYS`): PR expiry (default `3`) and closure-safe main LRU
   (default `15`).
 - `GC_MAX_SUBREQUESTS` (`FIRN_GC_MAX_SUBREQUESTS`): max GitHub API subrequests
-  per GC invocation (default `40` for Cloudflare Workers Free plan; increase on
-  Workers Paid plans, e.g. `800`).
+  per GC invocation (default `40` with D1, `20` with `LIBSQL_URL` on Cloudflare
+  Workers Free; increase on Workers Paid, e.g. `800`).
+- `MAIN_NARINFO_MAX_AGE` (`FIRN_MAIN_NARINFO_MAX_AGE`): `Cache-Control`
+  `max-age` in seconds for main-cache `.narinfo` responses (optional; default
+  `3600`).
+- `TOUCH_THROTTLE_SECONDS` (`FIRN_TOUCH_THROTTLE_SECONDS`): minimum interval in
+  seconds between `last_accessed_at` updates on cache hits (optional; default
+  `86400`).
 - `GITHUB_APP_ID` (`FIRN_GITHUB_APP_ID`): numeric GitHub App ID (optional;
   required for local manual pushes and private GHCR package pull fallback).
 - `OWNERS_JSON` (`FIRN_OWNERS_JSON`): JSON array of allowed GitHub users/orgs,
@@ -137,7 +158,7 @@ must also be listed in `allowed_repos`).
 #### 3. Apply migrations, deploy, and upload secrets
 
 See [.dev.vars.example](.dev.vars.example) for local development. In production,
-apply D1 migrations, deploy the Worker, and configure secrets via `cf`:
+apply migrations, deploy the Worker, and configure secrets via `cf`:
 
 ```sh
 pnpm exec cf d1 migrations apply <your-d1-database-id>
@@ -150,6 +171,11 @@ pnpm exec cf workers secrets update GITHUB_WEBHOOK_SECRET --worker firn
 pnpm exec cf workers secrets update MANUAL_TOKENS_JSON --worker firn
 pnpm exec cf workers secrets update ADMIN_TOKEN --worker firn
 ```
+
+When using Turso or libSQL instead of D1, apply `migrations/*.sql` with
+`firn migrate --libsql-url ... --libsql-auth-token ...` instead of
+`cf d1 migrations apply`, and upload `LIBSQL_AUTH_TOKEN` (if required) with
+`cf workers secrets update`.
 
 > **High-concurrency CI tip**: Enable **Read Replication** on the D1 database in
 > the Cloudflare dashboard. Firn automatically routes read-only cache lookups
@@ -179,9 +205,12 @@ export PR_SIGNING_KEY_FILE=/path/to/pr.key
 firn serve --host 0.0.0.0 --port 8787 --db /var/lib/firn/firn.db
 ```
 
-Pass `--libsql-url` (or set `LIBSQL_URL` + `LIBSQL_AUTH_TOKEN`) to store index
-state in Turso/libSQL instead of a local SQLite file. Set `--gc-interval 0` (or
-`GC_INTERVAL_MINUTES=0`) to disable built-in periodic GC.
+Pass `--libsql-url` and `--libsql-auth-token` (or set `LIBSQL_URL` /
+`LIBSQL_AUTH_TOKEN`) to store index state in Turso or any libSQL / Hrana
+endpoint instead of a local SQLite file. `LIBSQL_URL` accepts `libsql://`,
+`https://`, `http://`, `wss://`, and `ws://` URLs (including self-hosted
+`sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` / `?jwt=`). Set
+`--gc-interval 0` (or `GC_INTERVAL_MINUTES=0`) to disable built-in periodic GC.
 
 ### Docker
 
@@ -226,10 +255,14 @@ and `LoadCredential` secret wiring:
 ## Other Serverless Platforms (Turso / libSQL)
 
 [src/entry/web.ts](src/entry/web.ts) exports a standard Web Fetch handler
-(`default.fetch` and `createWebApp`) backed by Turso/libSQL over Hrana HTTP
-(`LIBSQL_URL` and `LIBSQL_AUTH_TOKEN`), with zero native dependencies and zero
-filesystem access at runtime. Before deploying (or after adding migrations),
-apply `migrations/*.sql` once with:
+(`default.fetch` and `createWebApp`) backed by Turso or any libSQL / Hrana HTTP
+endpoint (`LIBSQL_URL` and optional `LIBSQL_AUTH_TOKEN`), with zero native
+dependencies and zero filesystem access at runtime. `LIBSQL_URL` accepts
+`libsql://`, `https://`, `http://`, `wss://`, and `ws://` URLs (including
+self-hosted `sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` /
+`?jwt=`). Before deploying (or after adding migrations), apply
+`migrations/*.sql` once with `firn migrate` (passing `--libsql-url` /
+`--libsql-auth-token` or environment variables):
 
 ```sh
 LIBSQL_URL=libsql://... LIBSQL_AUTH_TOKEN=... firn migrate

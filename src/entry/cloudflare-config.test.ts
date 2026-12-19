@@ -88,4 +88,45 @@ describe("cloudflare.config.ts", () => {
       expect.objectContaining({ value: "https://nix.example.com" }),
     );
   });
+
+  it("supports libSQL Worker config, credential/conflict rejection, and cache window vars", () => {
+    const { worker: publicLibsql } = buildFirnConfig({
+      FIRN_LIBSQL_URL: "libsql://firn-org.turso.io",
+      FIRN_TOUCH_THROTTLE_SECONDS: "60",
+      FIRN_MAIN_NARINFO_MAX_AGE: "600",
+    });
+
+    expect(publicLibsql.env.DB).toBeUndefined();
+    expect(publicLibsql.env.LIBSQL_URL).toEqual(
+      expect.objectContaining({ value: "libsql://firn-org.turso.io" }),
+    );
+    expect(publicLibsql.env.TOUCH_THROTTLE_SECONDS).toEqual(
+      expect.objectContaining({ value: "60" }),
+    );
+    expect(publicLibsql.env.MAIN_NARINFO_MAX_AGE).toEqual(
+      expect.objectContaining({ value: "600" }),
+    );
+
+    expect(() =>
+      buildFirnConfig({
+        FIRN_LIBSQL_URL: "libsql://firn-org.turso.io?authToken=secret",
+      }),
+    ).toThrow(/must not embed credentials/);
+    expect(() =>
+      buildFirnConfig({
+        FIRN_LIBSQL_URL: "https://user:pass@sqld.example.com",
+      }),
+    ).toThrow(/HTTP Basic credentials/);
+    expect(() =>
+      buildFirnConfig({
+        FIRN_LIBSQL_URL: "libsql://host:8080?tls=invalid",
+      }),
+    ).toThrow(/unsupported libsql tls parameter/);
+    expect(() =>
+      buildFirnConfig({
+        FIRN_LIBSQL_URL: "libsql://firn-org.turso.io",
+        FIRN_D1_DATABASE_ID: "db-uuid-123",
+      }),
+    ).toThrow(/not both/);
+  });
 });

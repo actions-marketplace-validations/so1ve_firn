@@ -8,11 +8,101 @@ import type {
   SqlStatement,
 } from "../db.ts";
 
-export const normalizeLibsqlHttpUrl = (rawUrl: string): string =>
-  rawUrl
-    .trim()
-    .replace(/^libsql:\/\//, "https://")
-    .replace(/^ws(s?):\/\//, "http$1://");
+const LIBSQL_BIND_CHUNK = 500;
+
+export interface ResolvedLibsqlEndpoint {
+  url: string;
+  authToken: string | undefined;
+}
+
+const LIBSQL_SCHEME_MAP = new Map<string, "http" | "https">([
+  ["http", "http"],
+  ["https", "https"],
+  ["libsql", "https"],
+  ["ws", "http"],
+  ["wss", "https"],
+]);
+
+export function resolveLibsqlEndpoint(
+  rawUrl: string,
+  authToken?: string,
+): ResolvedLibsqlEndpoint {
+  const trimmed = rawUrl.trim();
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  if (!schemeMatch) {
+    throw new Error(
+      "invalid LIBSQL_URL: expected a scheme (libsql://, https://, http://, wss://, or ws://)",
+    );
+  }
+
+  const scheme = schemeMatch[1].toLowerCase();
+  const httpScheme = LIBSQL_SCHEME_MAP.get(scheme);
+  if (!httpScheme) {
+    throw new Error(
+      `unsupported LIBSQL_URL scheme '${schemeMatch[1]}://': expected libsql://, https://, http://, wss://, or ws://`,
+    );
+  }
+
+  // Map custom schemes before URL parsing because WHATWG URL ignores protocol mutations from non-special schemes
+  let parsed: URL;
+  try {
+    parsed = new URL(`${httpScheme}://${trimmed.slice(schemeMatch[0].length)}`);
+  } catch {
+    throw new Error(
+      "invalid LIBSQL_URL: expected a valid libsql://, https://, http://, wss://, or ws:// URL",
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "invalid LIBSQL_URL: HTTP Basic credentials in URL are not supported; pass LIBSQL_AUTH_TOKEN instead",
+    );
+  }
+
+  let authTokenParam: string | undefined;
+  let jwtParam: string | undefined;
+  const tokenKeys: string[] = [];
+  for (const [key, value] of parsed.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (lower === "authtoken") {
+      authTokenParam ||= value.trim() || undefined;
+      tokenKeys.push(key);
+    } else if (lower === "jwt") {
+      jwtParam ||= value.trim() || undefined;
+      tokenKeys.push(key);
+    }
+  }
+  for (const key of tokenKeys) {
+    parsed.searchParams.delete(key);
+  }
+  const urlToken = authTokenParam ?? jwtParam;
+
+  if (scheme === "libsql") {
+    const tls = parsed.searchParams.get("tls");
+    if (tls === "0" || tls === "false") {
+      parsed.protocol = "http:";
+    } else if (tls !== null && tls !== "1" && tls !== "true") {
+      throw new Error(`unsupported libsql tls parameter '${tls}'`);
+    }
+    parsed.searchParams.delete("tls");
+  }
+
+  // Hrana resolves "v2/pipeline" relative to baseUrl; non-root paths need a trailing slash to preserve prefixes.
+  if (parsed.pathname !== "/" && !parsed.pathname.endsWith("/")) {
+    parsed.pathname += "/";
+  }
+
+  const serialized = parsed.toString();
+  const url =
+    parsed.pathname === "/" && !parsed.search && !parsed.hash
+      ? serialized.slice(0, -1)
+      : serialized;
+
+  return {
+    url,
+    authToken: authToken?.trim() || urlToken || undefined,
+  };
+}
 
 function rowToObject<T>(
   columnNames: readonly (string | undefined)[],
@@ -33,25 +123,31 @@ export function openLibsql(
   authToken?: string,
   customFetch?: typeof globalThis.fetch,
 ): CloseableSqlDatabase {
-  const client = openHttp(
-    normalizeLibsqlHttpUrl(url),
-    authToken || undefined,
-    customFetch,
+  const { url: httpUrl, authToken: resolvedToken } = resolveLibsqlEndpoint(
+    url,
+    authToken,
   );
+  // Wrap globalThis.fetch so Hrana's detached call preserves Workers binding and honors stubbed globals
+  const fetchImpl: typeof globalThis.fetch =
+    customFetch ?? ((input, init) => globalThis.fetch(input, init));
+  const client = openHttp(httpUrl, resolvedToken, fetchImpl);
   client.intMode = "number";
 
-  async function withStream<T>(
+  // Close synchronously (non-async finally) right after queueing the single request so Hrana
+  // pipelines [execute/batch, close] into one HTTP roundtrip instead of a detached second fetch.
+  function withStream<T>(
     fn: (stream: ReturnType<typeof client.openStream>) => Promise<T>,
   ): Promise<T> {
     const stream = client.openStream();
     try {
-      return await fn(stream);
+      return fn(stream);
     } finally {
       stream.closeGracefully();
     }
   }
 
   return {
+    maxBindParams: LIBSQL_BIND_CHUNK,
     first: <T>(sql: string, params: readonly SqlParam[] = []) =>
       withStream(async (stream) => {
         const result = await stream.queryRow([sql, [...params]]);

@@ -36,6 +36,8 @@ import {
   getNarInfo,
   listUnreferencedBlobs,
 } from "./db.ts";
+import type { HranaPipelineRequestBody } from "./hrana-test-helper.ts";
+import { createMockHranaServer } from "./hrana-test-helper.ts";
 
 interface MockVersion {
   id: number;
@@ -307,18 +309,19 @@ describe("firn worker", () => {
   let prKey: SigningKeyPair;
   let rsa: Awaited<ReturnType<typeof generateRsaPair>>;
   let store: MockStore;
-  let testEnv: CloudflareWorkerEnv;
+  let testEnv: CloudflareWorkerEnv & { DB: D1Database };
 
   async function callWorker(
     input: Request | string,
     init?: RequestInit,
+    workerEnv: CloudflareWorkerEnv = testEnv,
   ): Promise<Response> {
     const ctx = createExecutionContext();
     const req =
       typeof input === "string"
         ? new Request(`https://cache.so1ve.dev${input}`, init)
         : input;
-    const response = await worker.fetch(req, testEnv, ctx);
+    const response = await worker.fetch(req, workerEnv, ctx);
     await waitOnExecutionContext(ctx);
 
     return response;
@@ -383,6 +386,7 @@ describe("firn worker", () => {
     repo: string,
     storePath: string,
     content: string,
+    workerEnv: CloudflareWorkerEnv = testEnv,
   ) {
     const bytes = encoder.encode(content);
     const narDigest = new Uint8Array(
@@ -394,27 +398,31 @@ describe("firn worker", () => {
       bytes,
     );
 
-    const commitRes = await callWorker("/api/v1/uploads/commit", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${bearer}`,
-        "Content-Type": "application/json",
+    const commitRes = await callWorker(
+      "/api/v1/uploads/commit",
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${bearer}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          entries: [
+            {
+              store_path: storePath,
+              nar_hash: narHash,
+              nar_size: bytes.length,
+              file_hash: fileHash,
+              file_size: bytes.length,
+              manifest_digest: manifestDigest,
+              blob_digest: blobHex,
+              references: [],
+            },
+          ],
+        } satisfies CommitRequest),
       },
-      body: JSON.stringify({
-        entries: [
-          {
-            store_path: storePath,
-            nar_hash: narHash,
-            nar_size: bytes.length,
-            file_hash: fileHash,
-            file_size: bytes.length,
-            manifest_digest: manifestDigest,
-            blob_digest: blobHex,
-            references: [],
-          },
-        ],
-      } satisfies CommitRequest),
-    });
+      workerEnv,
+    );
 
     expect(commitRes.status).toBe(200);
 
@@ -422,8 +430,12 @@ describe("firn worker", () => {
   }
 
   beforeEach(async () => {
+    const d1 = env.DB;
+    if (!d1) {
+      throw new Error("expected Miniflare test DB binding");
+    }
     await applyD1Migrations(
-      env.DB,
+      d1,
       (
         env as unknown as {
           TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1];
@@ -446,6 +458,7 @@ describe("firn worker", () => {
     vi.stubGlobal("fetch", createMockFetch(rsa.jwk, store));
 
     testEnv = Object.assign({}, env, {
+      DB: d1,
       PUBLIC_BASE_URL: "https://cache.so1ve.dev",
       GC_PR_TTL_DAYS: "3",
       GC_MAIN_LRU_DAYS: "15",
@@ -753,14 +766,14 @@ describe("firn worker", () => {
     await expect(delMatching.json()).resolves.toEqual({ removed: 1 });
     await expect(
       getNarInfo(
-        d1Adapter(env.DB),
+        d1Adapter(testEnv.DB),
         MAIN_SCOPE,
         "11111111111111111111111111111111",
       ),
     ).resolves.toBeNull();
     await expect(
       getNarInfo(
-        d1Adapter(env.DB),
+        d1Adapter(testEnv.DB),
         MAIN_SCOPE,
         "22222222222222222222222222222222",
       ),
@@ -774,7 +787,7 @@ describe("firn worker", () => {
     const zeroNarHash =
       "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
 
-    const db = d1Adapter(env.DB);
+    const db = d1Adapter(testEnv.DB);
     await commitEntries(db, [
       {
         ownerId: "so1ve",
@@ -1168,10 +1181,10 @@ describe("firn worker", () => {
     // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
     expect(round2.blobs_skipped).toBe(1);
     await expect(
-      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+      listUnreferencedBlobs(d1Adapter(testEnv.DB), "so1ve"),
     ).resolves.toEqual([]);
 
-    const liveBlobRow = await d1Adapter(env.DB).first<{
+    const liveBlobRow = await d1Adapter(testEnv.DB).first<{
       ghcr_version_id: number | null;
     }>("SELECT ghcr_version_id FROM blobs WHERE blob_digest = ?1", [
       liveBlobHex,
@@ -1663,7 +1676,7 @@ describe("firn worker", () => {
     await runScheduled();
 
     await expect(
-      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+      listUnreferencedBlobs(d1Adapter(testEnv.DB), "so1ve"),
     ).resolves.toEqual([]);
     expect(store.deletedVersions).toHaveLength(1);
     // 1 list call from the first daily orphan sweep + 1 to resolve the PR blob version ID.
@@ -1745,7 +1758,7 @@ describe("firn worker", () => {
     );
 
     // Backdate last_accessed_at so a direct /nar/*.nar.zst download (without .narinfo lookup) triggers touch.
-    await d1Adapter(env.DB).run(
+    await d1Adapter(testEnv.DB).run(
       "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
       [hash],
     );
@@ -1754,10 +1767,11 @@ describe("firn worker", () => {
 
     expect(narRes.status).toBe(302);
 
-    const updated = await d1Adapter(env.DB).first<{ last_accessed_at: number }>(
-      "SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1",
-      [hash],
-    );
+    const updated = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
+      hash,
+    ]);
 
     expect(updated!.last_accessed_at).toBeGreaterThan(100);
 
@@ -1781,5 +1795,286 @@ describe("firn worker", () => {
         PR_SIGNING_KEY: `cache.so1ve.dev-pr-renamed:${rawSecret}`,
       }),
     ).rejects.toThrow(/distinct signing keys/);
+  });
+
+  it("runs Worker on LIBSQL_URL without D1, honoring cache overrides, edge cache, budget 20 GC, and 500-param chunks", async () => {
+    const hrana = createMockHranaServer(d1Adapter(testEnv.DB), {
+      maxInParams: 80,
+    });
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (
+          url.hostname === "mock.turso.test" &&
+          url.pathname === "/v2/pipeline"
+        ) {
+          return hrana.handleRequest(req);
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const libsqlEnv: CloudflareWorkerEnv = {
+      ...testEnv,
+      DB: undefined,
+      LIBSQL_URL: "libsql://mock.turso.test",
+      LIBSQL_AUTH_TOKEN: "libsql-secret-token",
+      MAIN_NARINFO_MAX_AGE: "600",
+      TOUCH_THROTTLE_SECONDS: "5",
+    };
+
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/libsql-app" });
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const storePath = `/nix/store/${hash}-libsql-hello`;
+    const { narHash, blobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/libsql-app-cache",
+      storePath,
+      "libsql-nar-payload",
+      libsqlEnv,
+    );
+
+    expect(hrana.authHeaders.length).toBeGreaterThan(0);
+    expect(
+      hrana.authHeaders.every((h) => h === "Bearer libsql-secret-token"),
+    ).toBeTruthy();
+
+    const narinfoRes = await callWorker(
+      `/${hash}.narinfo`,
+      undefined,
+      libsqlEnv,
+    );
+
+    expect(narinfoRes.status).toBe(200);
+    expect(narinfoRes.headers.get("cache-control")).toBe("public, max-age=600");
+
+    const narinfoText = await narinfoRes.text();
+    const sig = narinfoText
+      .split("\n")
+      .find((line) => line.startsWith("Sig: "))
+      ?.slice(5);
+
+    expect(sig).toBeDefined();
+
+    const fp = fingerprint(storePath, narHash, "libsql-nar-payload".length, []);
+
+    await expect(
+      verifySignature(mainKey.publicString(), fp, sig!),
+    ).resolves.toBeTruthy();
+
+    const callsBeforeCacheHit = hrana.getPipelineCalls();
+    const cachedNarinfoRes = await callWorker(
+      `/${hash}.narinfo?bust=1`,
+      undefined,
+      libsqlEnv,
+    );
+
+    expect(cachedNarinfoRes.status).toBe(200);
+    await expect(cachedNarinfoRes.text()).resolves.toBe(narinfoText);
+    expect(hrana.getPipelineCalls()).toBe(callsBeforeCacheHit);
+
+    // Backdate last_accessed_at by 10s: skipped when throttle=60, updated when throttle=5
+    const backdatedTs = unixNow() - 10;
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE store_paths SET last_accessed_at = ?1 WHERE store_hash = ?2",
+      [backdatedTs, hash],
+    );
+
+    const highThrottleNar = await callWorker(
+      `/nar/${blobHex}.nar.zst`,
+      undefined,
+      { ...libsqlEnv, TOUCH_THROTTLE_SECONDS: "60" },
+    );
+
+    expect(highThrottleNar.status).toBe(302);
+
+    const untouchedRow = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
+      hash,
+    ]);
+
+    expect(untouchedRow?.last_accessed_at).toBe(backdatedTs);
+
+    const lowThrottleNar = await callWorker(
+      `/nar/${blobHex}.nar.zst`,
+      undefined,
+      libsqlEnv,
+    );
+
+    expect(lowThrottleNar.status).toBe(302);
+
+    const touchedRow = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
+      hash,
+    ]);
+
+    expect(touchedRow!.last_accessed_at).toBeGreaterThan(backdatedTs);
+
+    // Same-second hit with TOUCH_THROTTLE_SECONDS=0 skips no-op DB write (only 1 Hrana lookup)
+    hrana.resetCounters();
+    const zeroThrottleNar = await callWorker(
+      `/nar/${blobHex}.nar.zst`,
+      undefined,
+      { ...libsqlEnv, TOUCH_THROTTLE_SECONDS: "0" },
+    );
+
+    expect(zeroThrottleNar.status).toBe(302);
+    expect(hrana.getPipelineCalls()).toBe(1);
+
+    // 505 store paths -> ceil(505 / 500) = 2 Hrana queries instead of ceil(505 / 80) = 7
+    const bulkPaths = [storePath];
+    for (let i = 1; i < 505; i += 1) {
+      bulkPaths.push(`/nix/store/${String(i).padStart(32, "0")}-bulk-${i}`);
+    }
+    hrana.resetCounters();
+
+    const planRes = await callWorker(
+      "/api/v1/uploads/plan",
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${mainJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ store_paths: bulkPaths } satisfies PlanRequest),
+      },
+      libsqlEnv,
+    );
+
+    expect(planRes.status).toBe(200);
+    expect(hrana.getPipelineCalls()).toBe(2);
+    expect(hrana.executeParamCounts).toEqual([500, 5]);
+
+    const plan = await planRes.json<PlanResponse>();
+
+    expect(plan.missing).toHaveLength(504);
+    expect(plan.missing).not.toContain(hash);
+
+    // Seed 25 aged nar-* orphans; default LIBSQL_URL GC budget 20 (1 token + 1 list + 17 deletes) stops before deleting all 25
+    const oldIso = new Date((unixNow() - 7200) * 1000).toISOString();
+    const versions = store.versions.get("so1ve/libsql-app-cache") ?? [];
+    versions[0].updated_at = oldIso;
+    versions[0].metadata = { container: { tags: ["nar-live"] } };
+    for (let i = 0; i < 25; i += 1) {
+      versions.push({
+        id: 9000 + i,
+        name: `sha256:${String(i).padStart(64, "9")}`,
+        updated_at: oldIso,
+        metadata: { container: { tags: [`nar-orphan-${i}`] } },
+      });
+    }
+    store.versions.set("so1ve/libsql-app-cache", versions);
+
+    const schedCtx = createExecutionContext();
+    worker.scheduled({} as ScheduledController, libsqlEnv, schedCtx);
+    await waitOnExecutionContext(schedCtx);
+
+    expect(store.deletedVersions).toHaveLength(17);
+  });
+
+  it("returns 429 on Hrana 429/SQLITE_BUSY and 500 without leaking secrets on invalid or missing DB config", async () => {
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let hranaMode: "http-429" | "sqlite-busy" = "http-429";
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (
+          url.hostname === "overload.turso.test" &&
+          url.pathname === "/v2/pipeline"
+        ) {
+          if (hranaMode === "http-429") {
+            return new Response("Too Many Requests", { status: 429 });
+          }
+
+          const body = await req.json<HranaPipelineRequestBody>();
+
+          return Response.json({
+            baton: null,
+            base_url: null,
+            results: body.requests.map((item) =>
+              item.type === "close"
+                ? { type: "ok", response: { type: "close" } }
+                : {
+                    type: "error",
+                    error: {
+                      message: "busy",
+                      code: "SQLITE_BUSY",
+                    },
+                  },
+            ),
+          });
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const overloadedLibsqlEnv: CloudflareWorkerEnv = {
+      ...testEnv,
+      DB: undefined,
+      LIBSQL_URL: "libsql://overload.turso.test",
+    };
+
+    const http429Res = await callWorker(
+      "/11111111111111111111111111111111.narinfo",
+      undefined,
+      overloadedLibsqlEnv,
+    );
+
+    expect(http429Res.status).toBe(429);
+    expect(http429Res.headers.get("retry-after")).toBe("5");
+    expect(http429Res.headers.get("cache-control")).toBe("no-store");
+
+    hranaMode = "sqlite-busy";
+    const busyRes = await callWorker(
+      "/22222222222222222222222222222222.narinfo",
+      undefined,
+      overloadedLibsqlEnv,
+    );
+
+    expect(busyRes.status).toBe(429);
+    expect(busyRes.headers.get("retry-after")).toBe("5");
+    expect(busyRes.headers.get("cache-control")).toBe("no-store");
+
+    const misconfiguredRes = await callWorker(
+      "/33333333333333333333333333333333.narinfo",
+      undefined,
+      {
+        ...testEnv,
+        DB: undefined,
+        LIBSQL_URL: undefined,
+      },
+    );
+
+    expect(misconfiguredRes.status).toBe(500);
+    await expect(misconfiguredRes.text()).resolves.toContain(
+      "Cloudflare Worker requires either a D1 database binding (DB) or LIBSQL_URL",
+    );
+
+    const invalidUrlRes = await callWorker(
+      "/44444444444444444444444444444444.narinfo",
+      undefined,
+      {
+        ...testEnv,
+        DB: undefined,
+        LIBSQL_URL: "secret-token-without-scheme",
+      },
+    );
+
+    expect(invalidUrlRes.status).toBe(500);
+
+    const invalidUrlBody = await invalidUrlRes.text();
+
+    expect(invalidUrlBody).toContain("invalid LIBSQL_URL");
+    expect(invalidUrlBody).not.toContain("secret-token-without-scheme");
   });
 });
