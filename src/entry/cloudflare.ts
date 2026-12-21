@@ -4,6 +4,7 @@ import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
 import { d1Adapter } from "../server/db.ts";
 import { SCHEDULED_MAINTENANCE_INTERVAL_SECONDS, runGc } from "../server/gc.ts";
+import { invalidateNarInfoKeys } from "../server/routes/cache.ts";
 
 export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
   DB?: D1Database;
@@ -14,7 +15,10 @@ export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
 function openWorkerDatabase(env: CloudflareWorkerEnv) {
   const libsqlUrl = env.LIBSQL_URL?.trim();
   if (libsqlUrl) {
-    const db = openLibsql(libsqlUrl, env.LIBSQL_AUTH_TOKEN?.trim());
+    const db = openLibsql(
+      libsqlUrl,
+      env.LIBSQL_AUTH_TOKEN?.trim() || undefined,
+    );
 
     return { db, readDb: db, defaultMaxGcSubrequests: 20 };
   }
@@ -61,6 +65,13 @@ export default {
         const config = await loadConfig(env, { defaultMaxGcSubrequests });
         await runGc(db, config, false, {
           maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
+          onPathsEvicted: (keys, maxPurges) =>
+            invalidateNarInfoKeys(
+              caches.default,
+              config.publicBaseUrl,
+              keys,
+              maxPurges,
+            ) ?? undefined,
         });
       })(),
     );

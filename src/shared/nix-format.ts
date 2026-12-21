@@ -1,5 +1,6 @@
 const NIX_BASE32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz";
 const NIX_BASE32_RE = /^[0-9a-df-np-sv-z]+$/;
+const STORE_NAME_RE = /^[\w+\-.?=]+$/;
 const STORE_PREFIX = "/nix/store/";
 const encoder = new TextEncoder();
 
@@ -117,6 +118,10 @@ export function storePathBasename(storePath: string): string {
     throw new Error(`invalid Nix store path '${storePath}'`);
   }
   validateStoreHash(rest.slice(0, 32));
+  const name = rest.slice(33);
+  if (name === "." || name === ".." || !STORE_NAME_RE.test(name)) {
+    throw new Error(`invalid Nix store path '${storePath}'`);
+  }
 
   return rest;
 }
@@ -131,7 +136,7 @@ export function normalizeReferences(references: readonly string[]): string[] {
     ),
   );
 
-  return [...new Set(normalized.sort())];
+  return [...new Set(normalized)].sort();
 }
 
 export function fingerprint(

@@ -28,6 +28,28 @@ export const stripTrailingSlash = (url: string): string =>
 export const readBody = (response: Response): Promise<string> =>
   response.text().catch(() => "");
 
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  maxMs: number,
+): number | null {
+  const trimmed = header?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.ceil(seconds * 1000), maxMs);
+    }
+  }
+  const dateMs = Date.parse(trimmed) - Date.now();
+  if (Number.isFinite(dateMs) && dateMs > 0) {
+    return Math.min(dateMs, maxMs);
+  }
+
+  return null;
+}
+
 export function formatBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;
@@ -45,11 +67,12 @@ export function formatDurationMs(ms: number): string {
     return `${Math.max(0, Math.round(ms))}ms`;
   }
   const seconds = ms / 1000;
-  if (seconds < SECONDS_PER_MINUTE) {
+  if (Math.round(seconds * 10) < SECONDS_PER_MINUTE * 10) {
     return `${seconds.toFixed(1)}s`;
   }
+  const totalSeconds = Math.round(seconds);
 
-  return `${Math.floor(seconds / SECONDS_PER_MINUTE)}m${Math.round(seconds % SECONDS_PER_MINUTE)}s`;
+  return `${Math.floor(totalSeconds / SECONDS_PER_MINUTE)}m${totalSeconds % SECONDS_PER_MINUTE}s`;
 }
 
 export function formatAge(now: number, timestamp: number): string {
