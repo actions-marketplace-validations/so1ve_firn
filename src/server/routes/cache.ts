@@ -8,9 +8,12 @@ import {
 } from "../../shared/format.ts";
 import {
   CACHE_PRIORITY,
+  drvPathBasename,
+  renderBuildTraceDoi,
   renderNarInfo,
   renderNixCacheInfo,
   unixNow,
+  validateOutputName,
   validateSha256Hex,
   validateStoreHash,
 } from "../../shared/nix-format.ts";
@@ -19,10 +22,13 @@ import type { PublicKeysResponse } from "../../shared/protocol.ts";
 import type { AppBindings, EdgeCache } from "../app.ts";
 import { isDatabaseOverloadedError, parsePrParams } from "../app.ts";
 import { ghcrRepository } from "../config.ts";
+import type { ScopedBuildTraceKey, StorePathKey } from "../db.ts";
 import {
   getBlobForDownload,
+  getBuildTrace,
   getNarInfo,
   touchAccessedThrottled,
+  touchBuildTraceAccessedThrottled,
 } from "../db.ts";
 import { acquirePullToken } from "../github.ts";
 import { log } from "../log.ts";
@@ -41,16 +47,32 @@ const textResponse = (body: string, contentType: string, maxAge: number) =>
     },
   });
 
-function narInfoPathname(scope: string, storeHash: string): string | null {
+export type MetadataCacheKey = StorePathKey | ScopedBuildTraceKey;
+
+const escapePathSegment = (segment: string): string =>
+  segment.includes("?") ? segment.replaceAll("?", "%3F") : segment;
+
+function scopedPathname(scope: string, suffix: string): string | null {
   if (scope === MAIN_SCOPE) {
-    return `/${storeHash}.narinfo`;
+    return `/${suffix}`;
   }
   const pr = parsePrScope(scope);
   if (!pr) {
     return null;
   }
 
-  return `/pr/${pr.owner}/${pr.repo}/${pr.number}/${storeHash}.narinfo`;
+  return `/pr/${pr.owner}/${pr.repo}/${pr.number}/${suffix}`;
+}
+
+function metadataCachePathname(key: MetadataCacheKey): string | null {
+  if ("storeHash" in key) {
+    return scopedPathname(key.scope, `${key.storeHash}.narinfo`);
+  }
+
+  return scopedPathname(
+    key.scope,
+    `build-trace-v2/${escapePathSegment(key.drvPath)}/${escapePathSegment(key.outputName)}.doi`,
+  );
 }
 
 export function narInfoCacheKey(
@@ -58,9 +80,20 @@ export function narInfoCacheKey(
   scope: string,
   storeHash: string,
 ): Request {
-  const pathname = narInfoPathname(scope, storeHash);
+  const pathname = scopedPathname(scope, `${storeHash}.narinfo`);
   if (!pathname) {
     throw new Error(`invalid narinfo cache scope '${scope}'`);
+  }
+
+  return new Request(`${new URL(baseUrl).origin}${pathname}`, {
+    method: "GET",
+  });
+}
+
+function metadataCacheKey(baseUrl: string, key: MetadataCacheKey): Request {
+  const pathname = metadataCachePathname(key);
+  if (!pathname) {
+    throw new Error(`invalid cache scope '${key.scope}'`);
   }
 
   return new Request(`${new URL(baseUrl).origin}${pathname}`, {
@@ -71,7 +104,7 @@ export function narInfoCacheKey(
 export function invalidateNarInfoKeys(
   edgeCache: EdgeCache | undefined,
   baseUrl: string,
-  entries: readonly { scope: string; storeHash: string }[],
+  entries: readonly MetadataCacheKey[],
   maxPurges: number = MAX_EDGE_CACHE_PURGES,
 ): Promise<void> | null {
   if (!edgeCache?.delete || entries.length === 0 || maxPurges <= 0) {
@@ -81,26 +114,22 @@ export function invalidateNarInfoKeys(
   const origin = new URL(baseUrl).origin;
   const seen = new Set<string>();
   const tasks: Promise<void>[] = [];
-  for (const { scope, storeHash } of entries) {
+  for (const entry of entries) {
     if (tasks.length >= maxPurges) {
       break;
     }
-    const pathname = narInfoPathname(scope, storeHash);
-    if (!pathname) {
+    const pathname = metadataCachePathname(entry);
+    if (!pathname || seen.has(pathname)) {
       continue;
     }
-    const dedupeKey = `${scope}\0${storeHash}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-    seen.add(dedupeKey);
+    seen.add(pathname);
     tasks.push(
       deleteEntry(new Request(`${origin}${pathname}`, { method: "GET" })).then(
         () => {},
         (error: unknown) => {
-          log.warn("failed to invalidate narinfo edge cache", {
-            hash: storeHash,
-            scope,
+          log.warn("failed to invalidate edge cache entry", {
+            path: pathname,
+            scope: entry.scope,
             error: errorMessage(error),
           });
         },
@@ -113,7 +142,7 @@ export function invalidateNarInfoKeys(
 
 export function invalidateNarInfoCache(
   c: Context<AppBindings>,
-  entries: readonly { scope: string; storeHash: string }[],
+  entries: readonly MetadataCacheKey[],
 ): void {
   const pending = invalidateNarInfoKeys(
     c.get("edgeCache"),
@@ -127,37 +156,34 @@ export function invalidateNarInfoCache(
 
 function parseAccessMeta(
   header: string,
-): { storePathId: number; lastAccessedAt: number; expiresAt: number } | null {
+): { rowId: number; lastAccessedAt: number; expiresAt: number } | null {
   const match = /^(\d+):(\d+):(\d+)$/.exec(header);
   if (!match) {
     return null;
   }
-  const storePathId = Number(match[1]);
+  const rowId = Number(match[1]);
   const lastAccessedAt = Number(match[2]);
   const expiresAt = Number(match[3]);
   if (
-    !Number.isSafeInteger(storePathId) ||
+    !Number.isSafeInteger(rowId) ||
     !Number.isSafeInteger(lastAccessedAt) ||
     !Number.isSafeInteger(expiresAt)
   ) {
     return null;
   }
 
-  return { storePathId, lastAccessedAt, expiresAt };
+  return { rowId, lastAccessedAt, expiresAt };
 }
 
 function withAccessMeta(
   response: Response,
-  storePathId: number,
+  rowId: number,
   lastAccessedAt: number,
   expiresAt: number,
   maxAge?: number,
 ): Response {
   const headers = new Headers(response.headers);
-  headers.set(
-    accessMetaHeader,
-    `${storePathId}:${lastAccessedAt}:${expiresAt}`,
-  );
+  headers.set(accessMetaHeader, `${rowId}:${lastAccessedAt}:${expiresAt}`);
   if (maxAge !== undefined) {
     headers.delete("Age");
     headers.delete("Date");
@@ -192,19 +218,15 @@ const shouldTouchAccess = (
 
 const touchAccess = (
   c: Context<AppBindings>,
-  storePathId: number,
+  id: number,
   now: number,
   touchThrottleSeconds: number,
+  touch: typeof touchAccessedThrottled = touchAccessedThrottled,
 ): Promise<boolean> =>
-  touchAccessedThrottled(
-    c.get("db"),
-    storePathId,
-    now,
-    touchThrottleSeconds,
-  ).catch((error: unknown) => {
+  touch(c.get("db"), id, now, touchThrottleSeconds).catch((error: unknown) => {
     if (!isDatabaseOverloadedError(error)) {
       log.warn("failed to update last_accessed_at", {
-        id: storePathId,
+        id,
         error: errorMessage(error),
       });
     }
@@ -231,28 +253,28 @@ function prScopeFromParams(c: Context<AppBindings>): string {
   return prScope(owner, repo, prNumber);
 }
 
-async function serveNarInfo(
-  c: Context<AppBindings>,
-  scope: string,
-  narinfoFile: string,
-): Promise<Response> {
-  if (!narinfoFile.endsWith(".narinfo")) {
-    return c.text("not found", 404);
-  }
-  const storeHash = narinfoFile.slice(0, -".narinfo".length);
-  try {
-    validateStoreHash(storeHash);
-  } catch {
-    return c.text("invalid store hash", 404);
-  }
+interface CacheableEntry {
+  id: number;
+  lastAccessedAt: number;
+  response: Response;
+}
 
+async function serveWithEdgeCache(
+  c: Context<AppBindings>,
+  key: MetadataCacheKey,
+  notFoundMessage: string,
+  touch: typeof touchAccessedThrottled,
+  load: (maxAge: number) => Promise<CacheableEntry | null>,
+): Promise<Response> {
   const config = c.get("config");
   const { touchThrottleSeconds } = config.cache;
   const maxAge =
-    scope === MAIN_SCOPE ? config.cache.mainNarinfoMaxAge : PR_NARINFO_MAX_AGE;
+    key.scope === MAIN_SCOPE
+      ? config.cache.mainNarinfoMaxAge
+      : PR_NARINFO_MAX_AGE;
   const edgeCache = maxAge > 0 ? c.get("edgeCache") : undefined;
   const cacheKey = edgeCache
-    ? narInfoCacheKey(config.publicBaseUrl, scope, storeHash)
+    ? metadataCacheKey(config.publicBaseUrl, key)
     : null;
   if (edgeCache && cacheKey) {
     const cached = await edgeCache.match(cacheKey);
@@ -268,7 +290,7 @@ async function serveNarInfo(
           const remainingMaxAge = meta.expiresAt - now;
           const refreshed = remainingMaxAge > 0 ? cached.clone() : null;
           c.get("waitUntil")(
-            touchAccess(c, meta.storePathId, now, touchThrottleSeconds).then(
+            touchAccess(c, meta.rowId, now, touchThrottleSeconds, touch).then(
               (touched) => {
                 if (!touched || !refreshed) {
                   void refreshed?.body?.cancel();
@@ -281,7 +303,7 @@ async function serveNarInfo(
                     cacheKey,
                     withAccessMeta(
                       refreshed,
-                      meta.storePathId,
+                      meta.rowId,
                       now,
                       meta.expiresAt,
                       remainingMaxAge,
@@ -303,36 +325,27 @@ async function serveNarInfo(
     }
   }
 
-  const stored = await getNarInfo(c.get("readDb"), scope, storeHash);
-  if (!stored) {
-    return c.text("narinfo not found", 404, { "Cache-Control": "no-store" });
+  const loaded = await load(maxAge);
+  if (!loaded) {
+    return c.text(notFoundMessage, 404, { "Cache-Control": "no-store" });
   }
 
   const now = unixNow();
   const needsTouch = shouldTouchAccess(
     now,
-    stored.lastAccessedAt,
+    loaded.lastAccessedAt,
     touchThrottleSeconds,
-  );
-  const response = textResponse(
-    renderNarInfo({
-      ...stored,
-      url: `nar/${stored.blobDigest}.nar.zst`,
-      sig: stored.signature,
-    }),
-    "text/x-nix-narinfo",
-    maxAge,
   );
   if (edgeCache && cacheKey) {
     const expiresAt = now + maxAge;
-    const cachedResponse = response.clone();
+    const cachedResponse = loaded.response.clone();
     const putCache = (recordedAccessedAt: number) =>
       edgeCache
         .put(
           cacheKey,
           withAccessMeta(
             cachedResponse,
-            stored.id,
+            loaded.id,
             recordedAccessedAt,
             expiresAt,
           ),
@@ -345,16 +358,108 @@ async function serveNarInfo(
         });
     c.get("waitUntil")(
       needsTouch
-        ? touchAccess(c, stored.id, now, touchThrottleSeconds).then((touched) =>
-            putCache(touched ? now : stored.lastAccessedAt),
+        ? touchAccess(c, loaded.id, now, touchThrottleSeconds, touch).then(
+            (touched) => putCache(touched ? now : loaded.lastAccessedAt),
           )
-        : putCache(stored.lastAccessedAt),
+        : putCache(loaded.lastAccessedAt),
     );
   } else if (needsTouch) {
-    c.get("waitUntil")(touchAccess(c, stored.id, now, touchThrottleSeconds));
+    c.get("waitUntil")(
+      touchAccess(c, loaded.id, now, touchThrottleSeconds, touch),
+    );
   }
 
-  return response;
+  return loaded.response;
+}
+
+async function serveNarInfo(
+  c: Context<AppBindings>,
+  scope: string,
+  narinfoFile: string,
+): Promise<Response> {
+  if (!narinfoFile.endsWith(".narinfo")) {
+    return c.text("not found", 404);
+  }
+  const storeHash = narinfoFile.slice(0, -".narinfo".length);
+  try {
+    validateStoreHash(storeHash);
+  } catch {
+    return c.text("invalid store hash", 404);
+  }
+
+  return serveWithEdgeCache(
+    c,
+    { scope, storeHash },
+    "narinfo not found",
+    touchAccessedThrottled,
+    async (maxAge) => {
+      const stored = await getNarInfo(c.get("readDb"), scope, storeHash);
+      if (!stored) {
+        return null;
+      }
+
+      return {
+        id: stored.id,
+        lastAccessedAt: stored.lastAccessedAt,
+        response: textResponse(
+          renderNarInfo({
+            ...stored,
+            url: `nar/${stored.blobDigest}.nar.zst`,
+            sig: stored.signature,
+          }),
+          "text/x-nix-narinfo",
+          maxAge,
+        ),
+      };
+    },
+  );
+}
+
+async function serveBuildTrace(
+  c: Context<AppBindings>,
+  scope: string,
+): Promise<Response> {
+  const rawDrv = c.req.param("drv") ?? "";
+  const outputFile = c.req.param("output") ?? "";
+  if (!outputFile.endsWith(".doi")) {
+    return c.text("not found", 404);
+  }
+  const outputName = outputFile.slice(0, -".doi".length);
+  let drvPath: string;
+  try {
+    drvPath = drvPathBasename(rawDrv);
+    validateOutputName(outputName);
+  } catch {
+    return c.text("invalid build trace key", 404);
+  }
+
+  return serveWithEdgeCache(
+    c,
+    { scope, drvPath, outputName },
+    "build trace not found",
+    touchBuildTraceAccessedThrottled,
+    async (maxAge) => {
+      const stored = await getBuildTrace(
+        c.get("readDb"),
+        scope,
+        drvPath,
+        outputName,
+      );
+      if (!stored) {
+        return null;
+      }
+
+      return {
+        id: stored.id,
+        lastAccessedAt: stored.lastAccessedAt,
+        response: textResponse(
+          renderBuildTraceDoi(stored.outPath, stored.signature),
+          "application/json",
+          maxAge,
+        ),
+      };
+    },
+  );
 }
 
 async function serveNar(
@@ -438,6 +543,12 @@ export const handleMainNarInfo = (c: Context<AppBindings>) =>
 
 export const handlePrNarInfo = (c: Context<AppBindings>) =>
   serveNarInfo(c, prScopeFromParams(c), c.req.param("narinfo") ?? "");
+
+export const handleMainBuildTrace = (c: Context<AppBindings>) =>
+  serveBuildTrace(c, MAIN_SCOPE);
+
+export const handlePrBuildTrace = (c: Context<AppBindings>) =>
+  serveBuildTrace(c, prScopeFromParams(c));
 
 export const handleMainNar = (c: Context<AppBindings>) =>
   serveNar(c, MAIN_SCOPE, c.req.param("file") ?? "");

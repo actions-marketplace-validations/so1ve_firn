@@ -2,6 +2,8 @@ const NIX_BASE32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz";
 const NIX_BASE32_RE = /^[0-9a-df-np-sv-z]+$/;
 const STORE_NAME_RE = /^[\w+\-.?=]+$/;
 const STORE_PREFIX = "/nix/store/";
+const fixedContentAddressRe =
+  /^fixed:(?:r:|git:)?(?:md5|sha1|sha256|sha512):[^\s:]+$/;
 const encoder = new TextEncoder();
 
 // RFC 8410 PKCS#8 PrivateKeyInfo prefix for a 32-byte Ed25519 seed.
@@ -21,6 +23,7 @@ export interface NarInfo {
   narSize: number;
   references: string[];
   deriver: string | null;
+  ca?: string | null;
   sig: string;
 }
 
@@ -91,13 +94,21 @@ export function validateSha256Hex(value: string): void {
   }
 }
 
+const isSha256NixBase32 = (value: string): boolean =>
+  value.startsWith("sha256:") &&
+  value.length === 59 &&
+  NIX_BASE32_RE.test(value.slice(7));
+
 export function validateSha256NixBase32(value: string): void {
-  if (
-    !value.startsWith("sha256:") ||
-    value.length !== 59 ||
-    !NIX_BASE32_RE.test(value.slice(7))
-  ) {
+  if (!isSha256NixBase32(value)) {
     throw new Error(`invalid sha256 nixbase32 digest '${value}'`);
+  }
+}
+
+export function validateContentAddress(ca: string): void {
+  const isValidText = ca.startsWith("text:") && isSha256NixBase32(ca.slice(5));
+  if (!isValidText && !fixedContentAddressRe.test(ca)) {
+    throw new Error(`invalid Nix content address '${ca}'`);
   }
 }
 
@@ -126,15 +137,43 @@ export function storePathBasename(storePath: string): string {
   return rest;
 }
 
+export const normalizeStorePathBasename = (storePath: string): string =>
+  storePathBasename(
+    storePath.startsWith(STORE_PREFIX)
+      ? storePath
+      : `${STORE_PREFIX}${storePath}`,
+  );
+
+export function drvPathBasename(drvPath: string): string {
+  const base = normalizeStorePathBasename(drvPath);
+  if (!base.endsWith(".drv")) {
+    throw new Error(`derivation path must end with .drv: '${drvPath}'`);
+  }
+
+  return base;
+}
+
+export function validateOutputName(outputName: string): void {
+  if (
+    !outputName ||
+    outputName === "." ||
+    outputName === ".." ||
+    !STORE_NAME_RE.test(outputName)
+  ) {
+    throw new Error(`invalid Nix output name '${outputName}'`);
+  }
+}
+
+export const buildTraceKeyString = (
+  drvBasename: string,
+  outputName: string,
+): string => `${drvBasename}^${outputName}`;
+
 export const storeHashFromPath = (storePath: string): string =>
   storePathBasename(storePath).slice(0, 32);
 
 export function normalizeReferences(references: readonly string[]): string[] {
-  const normalized = references.map((ref) =>
-    storePathBasename(
-      ref.startsWith(STORE_PREFIX) ? ref : `${STORE_PREFIX}${ref}`,
-    ),
-  );
+  const normalized = references.map((ref) => normalizeStorePathBasename(ref));
 
   return [...new Set(normalized)].sort();
 }
@@ -152,6 +191,21 @@ export function fingerprint(
   return `1;${storePath};${narHash};${narSize};${fullRefs.join(",")}`;
 }
 
+export function buildTraceFingerprint(
+  drvPath: string,
+  outputName: string,
+  outPath: string,
+): string {
+  const drvBase = drvPathBasename(drvPath);
+  validateOutputName(outputName);
+  const outBase = normalizeStorePathBasename(outPath);
+
+  return JSON.stringify({
+    key: { drvPath: drvBase, outputName },
+    value: { outPath: outBase },
+  });
+}
+
 export const renderNixCacheInfo = (priority: number = CACHE_PRIORITY): string =>
   `StoreDir: /nix/store\nWantMassQuery: 1\nPriority: ${priority}\n`;
 
@@ -167,9 +221,25 @@ export function renderNarInfo(info: NarInfo): string {
     `References: ${info.references.join(" ")}`,
     ...(info.deriver ? [`Deriver: ${info.deriver}`] : []),
     `Sig: ${info.sig}`,
+    ...(info.ca ? [`CA: ${info.ca}`] : []),
   ];
 
   return `${lines.join("\n")}\n`;
+}
+
+export function renderBuildTraceDoi(
+  outPath: string,
+  signature: string,
+): string {
+  const outBase = normalizeStorePathBasename(outPath);
+  const sep = signature.indexOf(":");
+  if (sep <= 0 || sep === signature.length - 1) {
+    throw new Error(`invalid Nix build trace signature '${signature}'`);
+  }
+  const keyName = signature.slice(0, sep);
+  const sig = signature.slice(sep + 1);
+
+  return `${JSON.stringify({ outPath: outBase, signatures: [{ keyName, sig }] })}\n`;
 }
 
 export class SigningKeyPair {

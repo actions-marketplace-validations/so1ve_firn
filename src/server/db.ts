@@ -1,7 +1,11 @@
 import { MAIN_SCOPE, prScope } from "../shared/format.ts";
-import { storePathBasename } from "../shared/nix-format.ts";
+import {
+  buildTraceKeyString,
+  storePathBasename,
+} from "../shared/nix-format.ts";
 import type {
   BlockedBlob,
+  BuildTraceKey,
   OwnerStatusSummary,
   PrScopeSummary,
   StorePathSummary,
@@ -41,9 +45,15 @@ export interface StorePathKey {
   scope: string;
   storeHash: string;
 }
+export interface ScopedBuildTraceKey {
+  scope: string;
+  drvPath: string;
+  outputName: string;
+}
 export interface CommitResult {
   committed: number;
   overwritten: StorePathKey[];
+  overwrittenBuildTraces: ScopedBuildTraceKey[];
 }
 
 export interface SqlDatabase {
@@ -117,6 +127,7 @@ export interface StoredNarInfo {
   blobDigest: string;
   deriver: string | null;
   references: string[];
+  ca: string | null;
   signature: string;
   lastAccessedAt: number;
 }
@@ -136,13 +147,37 @@ export interface CommitRecord {
   fileHash: string;
   deriver: string | null;
   references: string[];
+  ca?: string | null;
   signature: string;
   now: number;
+}
+
+export interface BuildTraceCommitRecord {
+  ownerId: string;
+  scope: string;
+  prInfo: { repo: string; number: number } | null;
+  drvPath: string;
+  outputName: string;
+  outPath: string;
+  outStoreHash: string;
+  signature: string;
+  now: number;
+}
+
+export interface StoredBuildTrace {
+  id: number;
+  drvPath: string;
+  outputName: string;
+  outPath: string;
+  signature: string;
+  lastAccessedAt: number;
 }
 
 export interface CacheStats {
   mainPaths: number;
   prPaths: number;
+  mainBuildTraces: number;
+  prBuildTraces: number;
   activePrs: number;
 }
 
@@ -195,13 +230,67 @@ export async function existingStoreHashes(
   return present;
 }
 
+export async function existingBuildTraces(
+  db: SqlDatabase,
+  scope: string,
+  keys: readonly BuildTraceKey[],
+): Promise<Set<string>> {
+  const present = new Set<string>();
+  const isMain = scope === MAIN_SCOPE;
+  const chunkSize = Math.max(
+    1,
+    Math.floor((bindChunk(db) - (isMain ? 0 : 1)) / 2),
+  );
+  for (const chunk of chunks(keys, chunkSize)) {
+    const offset = isMain ? 1 : 2;
+    const valueTuples = chunk
+      .map((_, i) => `(?${offset + i * 2}, ?${offset + i * 2 + 1})`)
+      .join(", ");
+    const keyParams = chunk.flatMap((k) => [k.drv_path, k.output_name]);
+    const rows = await db.all<{ drv_path: string; output_name: string }>(
+      isMain
+        ? `SELECT drv_path, output_name FROM build_traces
+           WHERE scope = 'main' AND (drv_path, output_name) IN (VALUES ${valueTuples})`
+        : `SELECT DISTINCT drv_path, output_name FROM build_traces
+           WHERE scope IN (?1, 'main') AND (drv_path, output_name) IN (VALUES ${valueTuples})`,
+      isMain ? keyParams : [scope, ...keyParams],
+    );
+    for (const row of rows) {
+      present.add(buildTraceKeyString(row.drv_path, row.output_name));
+    }
+  }
+
+  return present;
+}
+
+function setPrScopeUpsert(
+  prUpserts: Map<string, SqlStatement>,
+  ownerId: string,
+  scope: string,
+  prInfo: { repo: string; number: number } | null,
+  now: number,
+): void {
+  if (!prInfo) {
+    return;
+  }
+  prUpserts.set(scope, {
+    sql: `INSERT INTO pr_scopes (owner_id, repo, pr_number, updated_at)
+          VALUES (?1, ?2, ?3, ?4)
+          ON CONFLICT(owner_id, repo, pr_number) DO UPDATE SET
+            updated_at = excluded.updated_at
+          WHERE updated_at < excluded.updated_at`,
+    params: [ownerId, prInfo.repo, prInfo.number, now],
+  });
+}
+
 export async function commitEntries(
   db: SqlDatabase,
   records: readonly CommitRecord[],
   touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
+  buildTraces: readonly BuildTraceCommitRecord[] = [],
 ): Promise<CommitResult> {
-  if (records.length === 0) {
-    return { committed: 0, overwritten: [] };
+  if (records.length === 0 && buildTraces.length === 0) {
+    return { committed: 0, overwritten: [], overwrittenBuildTraces: [] };
   }
 
   const overwritten: StorePathKey[] = [];
@@ -267,12 +356,12 @@ export async function commitEntries(
       pathUpserts.push({
         sql: `INSERT INTO store_paths (
                 scope, store_hash, store_path, nar_hash, nar_size,
-                file_hash, blob_id, deriver, references_json, signature,
+                file_hash, blob_id, deriver, references_json, ca, signature,
                 created_at, last_accessed_at
               ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 (SELECT id FROM blobs WHERE owner_id = ?7 AND ghcr_package = ?8 AND blob_digest = ?9),
-                ?10, ?11, ?12, ?13, ?13
+                ?10, ?11, ?12, ?13, ?14, ?14
               )
               ON CONFLICT(scope, store_hash) DO UPDATE SET
                 store_path = excluded.store_path,
@@ -282,6 +371,7 @@ export async function commitEntries(
                 blob_id = excluded.blob_id,
                 deriver = excluded.deriver,
                 references_json = excluded.references_json,
+                ca = excluded.ca,
                 signature = excluded.signature,
                 last_accessed_at = excluded.last_accessed_at
               WHERE store_path != excluded.store_path
@@ -291,8 +381,9 @@ export async function commitEntries(
                  OR blob_id != excluded.blob_id
                  OR deriver IS NOT excluded.deriver
                  OR references_json != excluded.references_json
+                 OR ca IS NOT excluded.ca
                  OR signature != excluded.signature
-                 OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?14)`,
+                 OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?15)`,
         params: [
           r.scope,
           r.storeHash,
@@ -305,22 +396,13 @@ export async function commitEntries(
           r.blobDigest,
           r.deriver,
           JSON.stringify(r.references),
+          r.ca ?? null,
           r.signature,
           r.now,
           touchThrottleSeconds,
         ],
       });
-
-      if (r.prInfo) {
-        prUpserts.set(r.scope, {
-          sql: `INSERT INTO pr_scopes (owner_id, repo, pr_number, updated_at)
-                VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(owner_id, repo, pr_number) DO UPDATE SET
-                  updated_at = excluded.updated_at
-                WHERE updated_at < excluded.updated_at`,
-          params: [r.ownerId, r.prInfo.repo, r.prInfo.number, r.now],
-        });
-      }
+      setPrScopeUpsert(prUpserts, r.ownerId, r.scope, r.prInfo, r.now);
     }
 
     await db.batch([
@@ -330,7 +412,94 @@ export async function commitEntries(
     ]);
   }
 
-  return { committed: records.length, overwritten };
+  const overwrittenBuildTraces: ScopedBuildTraceKey[] = [];
+  const seenOverwrittenTraces = new Set<string>();
+  const traceKeyChunkSize = Math.max(1, Math.floor((bindChunk(db) - 1) / 2));
+  for (const traceChunk of chunks(buildTraces, COMMIT_BATCH_SIZE)) {
+    const keysByScope = new Map<
+      string,
+      Map<string, { drvPath: string; outputName: string }>
+    >();
+    const traceUpserts: SqlStatement[] = [];
+    const prUpserts = new Map<string, SqlStatement>();
+
+    for (const t of traceChunk) {
+      let scopeKeys = keysByScope.get(t.scope);
+      if (!scopeKeys) {
+        scopeKeys = new Map();
+        keysByScope.set(t.scope, scopeKeys);
+      }
+      scopeKeys.set(buildTraceKeyString(t.drvPath, t.outputName), {
+        drvPath: t.drvPath,
+        outputName: t.outputName,
+      });
+
+      traceUpserts.push({
+        sql: `INSERT INTO build_traces (
+                owner_id, scope, drv_path, output_name, out_path, out_store_hash,
+                signature, created_at, last_accessed_at
+              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+              ON CONFLICT(scope, drv_path, output_name) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                out_path = excluded.out_path,
+                out_store_hash = excluded.out_store_hash,
+                signature = excluded.signature,
+                last_accessed_at = excluded.last_accessed_at
+              WHERE owner_id != excluded.owner_id
+                 OR out_path != excluded.out_path
+                 OR out_store_hash != excluded.out_store_hash
+                 OR signature != excluded.signature
+                 OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?9)`,
+        params: [
+          t.ownerId,
+          t.scope,
+          t.drvPath,
+          t.outputName,
+          t.outPath,
+          t.outStoreHash,
+          t.signature,
+          t.now,
+          touchThrottleSeconds,
+        ],
+      });
+      setPrScopeUpsert(prUpserts, t.ownerId, t.scope, t.prInfo, t.now);
+    }
+
+    for (const [scope, scopeKeys] of keysByScope) {
+      for (const keyChunk of chunks(
+        [...scopeKeys.values()],
+        traceKeyChunkSize,
+      )) {
+        const valueTuples = keyChunk
+          .map((_, i) => `(?${2 + i * 2}, ?${3 + i * 2})`)
+          .join(", ");
+        const keyParams = keyChunk.flatMap((k) => [k.drvPath, k.outputName]);
+        const existingRows = await db.all<{
+          drvPath: string;
+          outputName: string;
+        }>(
+          `SELECT drv_path AS drvPath, output_name AS outputName FROM build_traces
+           WHERE scope = ?1 AND (drv_path, output_name) IN (VALUES ${valueTuples})`,
+          [scope, ...keyParams],
+        );
+        for (const row of existingRows) {
+          const key = `${scope}\0${row.drvPath}\0${row.outputName}`;
+          if (!seenOverwrittenTraces.has(key)) {
+            seenOverwrittenTraces.add(key);
+            overwrittenBuildTraces.push({
+              scope,
+              drvPath: row.drvPath,
+              outputName: row.outputName,
+            });
+          }
+        }
+      }
+    }
+
+    await db.batch([...traceUpserts, ...prUpserts.values()]);
+  }
+
+  return { committed: records.length, overwritten, overwrittenBuildTraces };
 }
 
 export async function getNarInfo(
@@ -345,7 +514,7 @@ export async function getNarInfo(
     `SELECT sp.id, sp.store_path AS storePath, sp.nar_hash AS narHash,
             sp.nar_size AS narSize, sp.file_hash AS fileHash,
             b.file_size AS fileSize, b.blob_digest AS blobDigest,
-            sp.deriver, sp.references_json, sp.signature,
+            sp.deriver, sp.references_json, sp.ca, sp.signature,
             sp.last_accessed_at AS lastAccessedAt
      FROM store_paths sp
      JOIN blobs b ON b.id = sp.blob_id
@@ -364,6 +533,29 @@ export async function getNarInfo(
   const { references_json, ...rest } = row;
 
   return { ...rest, references: JSON.parse(references_json) as string[] };
+}
+
+export function getBuildTrace(
+  db: SqlDatabase,
+  scope: string,
+  drvPath: string,
+  outputName: string,
+): Promise<StoredBuildTrace | null> {
+  const isMain = scope === MAIN_SCOPE;
+
+  return db.first<StoredBuildTrace>(
+    `SELECT id, drv_path AS drvPath, output_name AS outputName,
+            out_path AS outPath, signature,
+            last_accessed_at AS lastAccessedAt
+     FROM build_traces
+     WHERE ${
+       isMain
+         ? "scope = 'main' AND drv_path = ?1 AND output_name = ?2"
+         : "scope IN (?1, 'main') AND drv_path = ?2 AND output_name = ?3 ORDER BY CASE WHEN scope = ?1 THEN 0 ELSE 1 END"
+     }
+     LIMIT 1`,
+    isMain ? [drvPath, outputName] : [scope, drvPath, outputName],
+  );
 }
 
 export interface DownloadBlobRecord extends BlobRecord {
@@ -393,14 +585,15 @@ export function getBlobForDownload(
   );
 }
 
-export async function touchAccessedThrottled(
+async function touchTableAccessedThrottled(
   db: SqlDatabase,
+  table: "store_paths" | "build_traces",
   id: number,
   now: number,
-  touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
+  touchThrottleSeconds: number,
 ): Promise<boolean> {
   const res = await db.run(
-    `UPDATE store_paths SET last_accessed_at = ?1
+    `UPDATE ${table} SET last_accessed_at = ?1
      WHERE id = ?2 AND last_accessed_at < ?3`,
     [now, id, now - touchThrottleSeconds],
   );
@@ -408,11 +601,38 @@ export async function touchAccessedThrottled(
     return true;
   }
   const stillExists = await db.first<{ found: number }>(
-    "SELECT 1 AS found FROM store_paths WHERE id = ?1",
+    `SELECT 1 AS found FROM ${table} WHERE id = ?1`,
     [id],
   );
 
   return stillExists !== null;
+}
+
+export const touchAccessedThrottled = (
+  db: SqlDatabase,
+  id: number,
+  now: number,
+  touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
+): Promise<boolean> =>
+  touchTableAccessedThrottled(db, "store_paths", id, now, touchThrottleSeconds);
+
+export const touchBuildTraceAccessedThrottled = (
+  db: SqlDatabase,
+  id: number,
+  now: number,
+  touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
+): Promise<boolean> =>
+  touchTableAccessedThrottled(
+    db,
+    "build_traces",
+    id,
+    now,
+    touchThrottleSeconds,
+  );
+
+export interface DeletedEntries {
+  paths: StorePathKey[];
+  buildTraces: ScopedBuildTraceKey[];
 }
 
 export async function deletePrScope(
@@ -420,11 +640,17 @@ export async function deletePrScope(
   ownerId: string,
   repo: string,
   prNumber: number,
-): Promise<StorePathKey[]> {
-  const [pathsRes] = await db.batch([
+): Promise<DeletedEntries> {
+  const scope = prScope(ownerId, repo, prNumber);
+  const [pathsRes, tracesRes] = await db.batch([
     {
       sql: "DELETE FROM store_paths WHERE scope = ?1 RETURNING scope, store_hash AS storeHash",
-      params: [prScope(ownerId, repo, prNumber)],
+      params: [scope],
+      wantRows: true,
+    },
+    {
+      sql: "DELETE FROM build_traces WHERE scope = ?1 RETURNING scope, drv_path AS drvPath, output_name AS outputName",
+      params: [scope],
       wantRows: true,
     },
     {
@@ -433,7 +659,11 @@ export async function deletePrScope(
     },
   ]);
 
-  return (pathsRes?.rows as StorePathKey[] | undefined) ?? [];
+  return {
+    paths: (pathsRes?.rows as unknown as StorePathKey[] | undefined) ?? [],
+    buildTraces:
+      (tracesRes?.rows as unknown as ScopedBuildTraceKey[] | undefined) ?? [],
+  };
 }
 
 export async function evictExpiredPrScopes(
@@ -441,31 +671,43 @@ export async function evictExpiredPrScopes(
   cutoffTs: number,
   dryRun: boolean,
   evictedOut?: StorePathKey[],
-): Promise<number> {
+  evictedTracesOut?: ScopedBuildTraceKey[],
+): Promise<{ pathsRemoved: number; buildTracesRemoved: number }> {
   const hasExpired = await db.first<{ found: number }>(
     "SELECT 1 AS found FROM pr_scopes WHERE updated_at < ?1 LIMIT 1",
     [cutoffTs],
   );
   if (!hasExpired) {
-    return 0;
+    return { pathsRemoved: 0, buildTracesRemoved: 0 };
   }
 
   const expiredSubquery = `SELECT ${PR_SCOPE_EXPR} FROM pr_scopes WHERE updated_at < ?1`;
   if (dryRun) {
-    const row = await db.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM store_paths WHERE scope IN (${expiredSubquery})`,
+    const row = await db.first<{
+      pathsRemoved: number;
+      buildTracesRemoved: number;
+    }>(
+      `SELECT
+         (SELECT COUNT(*) FROM store_paths WHERE scope IN (${expiredSubquery})) AS pathsRemoved,
+         (SELECT COUNT(*) FROM build_traces WHERE scope IN (${expiredSubquery})) AS buildTracesRemoved`,
       [cutoffTs],
     );
 
-    return row?.count ?? 0;
+    return row ?? { pathsRemoved: 0, buildTracesRemoved: 0 };
   }
 
-  const wantRows = evictedOut !== undefined;
-  const [pathsRes] = await db.batch([
+  const wantPathRows = evictedOut !== undefined;
+  const wantTraceRows = evictedTracesOut !== undefined;
+  const [pathsRes, tracesRes] = await db.batch([
     {
-      sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
+      sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING ${wantPathRows ? "scope, store_hash AS storeHash" : "1"}`,
       params: [cutoffTs],
-      wantRows,
+      wantRows: wantPathRows,
+    },
+    {
+      sql: `DELETE FROM build_traces WHERE scope IN (${expiredSubquery}) RETURNING ${wantTraceRows ? "scope, drv_path AS drvPath, output_name AS outputName" : "1"}`,
+      params: [cutoffTs],
+      wantRows: wantTraceRows,
     },
     {
       sql: "DELETE FROM pr_scopes WHERE updated_at < ?1",
@@ -475,13 +717,132 @@ export async function evictExpiredPrScopes(
   if (evictedOut && pathsRes?.rows?.length) {
     evictedOut.push(...(pathsRes.rows as unknown as StorePathKey[]));
   }
+  if (evictedTracesOut && tracesRes?.rows?.length) {
+    evictedTracesOut.push(
+      ...(tracesRes.rows as unknown as ScopedBuildTraceKey[]),
+    );
+  }
 
-  return pathsRes?.changes ?? 0;
+  return {
+    pathsRemoved: pathsRes?.changes ?? 0,
+    buildTracesRemoved: tracesRes?.changes ?? 0,
+  };
+}
+
+export async function evictStaleMainBuildTraces(
+  db: SqlDatabase,
+  cutoffTs: number,
+  dryRun: boolean,
+  evictedMainHashes: readonly string[] = [],
+  evictedTracesOut?: ScopedBuildTraceKey[],
+): Promise<number> {
+  let removed = 0;
+  const wantRows = evictedTracesOut !== undefined;
+
+  // Delete traces whose main store path was just evicted so no dangling .doi remains
+  if (evictedMainHashes.length > 0) {
+    const uniqueHashes = [...new Set(evictedMainHashes)];
+    if (dryRun) {
+      for (const hashChunk of chunks(uniqueHashes, bindChunk(db))) {
+        const row = await db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM build_traces
+           WHERE scope = 'main' AND out_store_hash IN (${placeholders(hashChunk.length)})`,
+          hashChunk,
+        );
+        removed += row?.count ?? 0;
+      }
+    } else {
+      const statements: SqlStatement[] = chunks(
+        uniqueHashes,
+        bindChunk(db),
+      ).map((hashChunk) => ({
+        sql: `DELETE FROM build_traces
+              WHERE scope = 'main' AND out_store_hash IN (${placeholders(hashChunk.length)})
+              RETURNING ${wantRows ? "scope, drv_path AS drvPath, output_name AS outputName" : "1"}`,
+        params: hashChunk,
+        wantRows,
+      }));
+      for (const batch of chunks(statements)) {
+        for (const res of await db.batch(batch)) {
+          removed += res.changes;
+          if (evictedTracesOut && res.rows?.length) {
+            evictedTracesOut.push(
+              ...(res.rows as unknown as ScopedBuildTraceKey[]),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const staleCondition = `scope = 'main' AND last_accessed_at < ?1
+    AND NOT EXISTS (
+      SELECT 1 FROM store_paths sp
+      WHERE sp.scope = 'main' AND sp.store_hash = build_traces.out_store_hash
+    )`;
+  const hasStale = await db.first<{ found: number }>(
+    `SELECT 1 AS found FROM build_traces WHERE ${staleCondition} LIMIT 1`,
+    [cutoffTs],
+  );
+  if (!hasStale) {
+    return removed;
+  }
+
+  if (dryRun) {
+    const row = await db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM build_traces WHERE ${staleCondition}`,
+      [cutoffTs],
+    );
+
+    return removed + (row?.count ?? 0);
+  }
+
+  const deleteChunkSize = Math.max(1, bindChunk(db) - 1);
+  let lastId = 0;
+  for (;;) {
+    const page = await db.all<{ id: number }>(
+      `SELECT id FROM build_traces
+       WHERE ${staleCondition} AND id > ?2
+       ORDER BY id
+       LIMIT ?3`,
+      [cutoffTs, lastId, EVICT_PAGE_SIZE],
+    );
+    if (page.length === 0) {
+      break;
+    }
+    const pageIds = page.map((row) => row.id);
+    const statements: SqlStatement[] = chunks(pageIds, deleteChunkSize).map(
+      (idChunk) => ({
+        sql: `DELETE FROM build_traces
+              WHERE ${staleCondition} AND id IN (${placeholders(idChunk.length, 2)})
+              RETURNING ${wantRows ? "scope, drv_path AS drvPath, output_name AS outputName" : "1"}`,
+        params: [cutoffTs, ...idChunk],
+        wantRows,
+      }),
+    );
+    for (const batch of chunks(statements)) {
+      for (const res of await db.batch(batch)) {
+        removed += res.changes;
+        if (evictedTracesOut && res.rows?.length) {
+          evictedTracesOut.push(
+            ...(res.rows as unknown as ScopedBuildTraceKey[]),
+          );
+        }
+      }
+    }
+    if (page.length < EVICT_PAGE_SIZE) {
+      break;
+    }
+    lastId = page.at(-1)!.id;
+  }
+
+  return removed;
 }
 
 export interface EvictMainPathsResult {
   removed: number;
   aborted: boolean;
+  removedHashes: string[];
 }
 
 export async function evictStaleMainPaths(
@@ -495,7 +856,7 @@ export async function evictStaleMainPaths(
     [cutoffTs],
   );
   if (!hasStale) {
-    return { removed: 0, aborted: false };
+    return { removed: 0, aborted: false, removedHashes: [] };
   }
 
   const epochRow = await db.first<{ commitEpoch: number }>(
@@ -609,10 +970,12 @@ export async function evictStaleMainPaths(
   }
 
   const victimIds: number[] = [];
+  const victimHashes: string[] = [];
   const refreshedByTs = new Map<number, number[]>();
   for (const [i, node] of nodes.entries()) {
     if (visited[i] === 0) {
       victimIds.push(node.id);
+      victimHashes.push(node.basename.slice(0, 32));
     } else if (
       node.lastAccessedAt < cutoffTs &&
       effectiveTs[i] > node.lastAccessedAt
@@ -627,19 +990,22 @@ export async function evictStaleMainPaths(
   }
 
   if (dryRun || (victimIds.length === 0 && refreshedByTs.size === 0)) {
-    return { removed: victimIds.length, aborted: false };
+    return {
+      removed: victimIds.length,
+      aborted: false,
+      removedHashes: dryRun ? victimHashes : [],
+    };
   }
 
-  const wantRows = evictedOut !== undefined;
   const deleteStatements: SqlStatement[] = chunks(victimIds, bindChunk(db)).map(
     (chunk) => ({
       sql: `DELETE FROM store_paths
             WHERE id IN (${placeholders(chunk.length)})
               AND last_accessed_at < ?${chunk.length + 1}
               AND (SELECT commit_epoch FROM cache_stats WHERE id = 1) = ?${chunk.length + 2}
-            RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
+            RETURNING scope, store_hash AS storeHash`,
       params: [...chunk, cutoffTs, commitEpoch],
-      wantRows,
+      wantRows: true,
     }),
   );
   const refreshStatements: SqlStatement[] = [];
@@ -653,12 +1019,19 @@ export async function evictStaleMainPaths(
   }
 
   let removed = 0;
+  const removedHashes: string[] = [];
   for (const batch of chunks(deleteStatements)) {
     const results = await db.batch(batch);
     for (const res of results) {
       removed += res.changes;
-      if (evictedOut && res.rows?.length) {
-        evictedOut.push(...(res.rows as unknown as StorePathKey[]));
+      if (res.rows?.length) {
+        const deletedKeys = res.rows as unknown as StorePathKey[];
+        for (const key of deletedKeys) {
+          removedHashes.push(key.storeHash);
+        }
+        if (evictedOut) {
+          evictedOut.push(...deletedKeys);
+        }
       }
     }
   }
@@ -674,7 +1047,7 @@ export async function evictStaleMainPaths(
     aborted = (afterEpoch?.commitEpoch ?? 0) !== commitEpoch;
   }
 
-  return { removed, aborted };
+  return { removed, aborted, removedHashes };
 }
 
 export async function countUnreferencedBlobs(
@@ -973,12 +1346,22 @@ export async function cacheStats(db: SqlDatabase): Promise<CacheStats> {
     `SELECT
        cs.main_paths AS mainPaths,
        cs.pr_paths AS prPaths,
+       cs.main_build_traces AS mainBuildTraces,
+       cs.pr_build_traces AS prBuildTraces,
        (SELECT COUNT(*) FROM pr_scopes) AS activePrs
      FROM cache_stats cs
      WHERE cs.id = 1`,
   );
 
-  return row ?? { mainPaths: 0, prPaths: 0, activePrs: 0 };
+  return (
+    row ?? {
+      mainPaths: 0,
+      prPaths: 0,
+      mainBuildTraces: 0,
+      prBuildTraces: 0,
+      activePrs: 0,
+    }
+  );
 }
 
 export async function listOwnerSummaries(
@@ -1094,18 +1477,37 @@ export async function deleteStorePaths(
     storeHash: string | null;
     query: string | null;
   },
-): Promise<StorePathKey[]> {
-  const { where, params } = buildWhere([
+): Promise<DeletedEntries> {
+  const { where: pathWhere, params: pathParams } = buildWhere([
     ["blob_id IN (SELECT id FROM blobs WHERE owner_id = ?)", filters.ownerId],
     ["scope = ?", filters.scope],
     ["store_hash = ?", filters.storeHash],
     ["INSTR(LOWER(store_path), LOWER(?)) > 0", filters.query],
   ]);
+  const { where: traceWhere, params: traceParams } = buildWhere([
+    ["owner_id = ?", filters.ownerId],
+    ["scope = ?", filters.scope],
+    ["out_store_hash = ?", filters.storeHash],
+    ["INSTR(LOWER(out_path), LOWER(?)) > 0", filters.query],
+  ]);
+  const [pathsRes, tracesRes] = await db.batch([
+    {
+      sql: `DELETE FROM store_paths ${pathWhere} RETURNING scope, store_hash AS storeHash`,
+      params: pathParams,
+      wantRows: true,
+    },
+    {
+      sql: `DELETE FROM build_traces ${traceWhere} RETURNING scope, drv_path AS drvPath, output_name AS outputName`,
+      params: traceParams,
+      wantRows: true,
+    },
+  ]);
 
-  return db.all<StorePathKey>(
-    `DELETE FROM store_paths ${where} RETURNING scope, store_hash AS storeHash`,
-    params,
-  );
+  return {
+    paths: (pathsRes?.rows as unknown as StorePathKey[] | undefined) ?? [],
+    buildTraces:
+      (tracesRes?.rows as unknown as ScopedBuildTraceKey[] | undefined) ?? [],
+  };
 }
 
 export async function listPrScopes(

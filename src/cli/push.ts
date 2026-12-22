@@ -11,16 +11,23 @@ import { ClercError, createLogger } from "clerc";
 import {
   parseRetryAfterMs,
   readBody,
+  sleep,
   stripTrailingSlash,
 } from "../shared/format.ts";
 import {
+  buildTraceKeyString,
+  drvPathBasename,
   encodeHex,
   formatSha256NixBase32,
   normalizeReferences,
   storeHashFromPath,
+  storePathBasename,
+  validateOutputName,
 } from "../shared/nix-format.ts";
 import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
 import type {
+  BuildTraceKey,
+  CommitBuildTraceEntry,
   CommitEntry,
   CommitRequest,
   CommitResponse,
@@ -28,22 +35,29 @@ import type {
   PlanResponse,
 } from "../shared/protocol.ts";
 import { formatBytes, formatDurationMs, formatStorePath } from "./format.ts";
+import type { ParsedDerivationHeader } from "./nix/derivation.ts";
+import {
+  hasFloatingCaOutput,
+  hasUnresolvedOutput,
+  isFixedOutputDerivation,
+  parseDerivationHeader,
+} from "./nix/derivation.ts";
 
 const COMMIT_BATCH_SIZE = 15;
 const PLAN_BATCH_SIZE = 2000;
 const TOKEN_REFRESH_MS = 180_000;
 const pathInfoBatchSize = 500;
+const buildTraceQueryBatchSize = 200;
+const commitBuildTraceBatchSize = 200;
 const maxHttpRetries = 5;
 const baseRetryDelayMs = 200;
 const maxRetryDelayMs = 15_000;
 const maxRetryAfterMs = 120_000;
 const maxStderrBytes = 8192;
+const maxNixStdoutBytes = 64 * 1024 * 1024;
 const killEscalationMs = 5000;
 const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
 const storePrefix = "/nix/store/";
-
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
 
 const isAbortError = (error: unknown): boolean =>
   error instanceof Error && error.name === "AbortError";
@@ -84,7 +98,7 @@ export async function fetchWithRetry(
       ) {
         throw error;
       }
-      await sleep(backoffDelayMs(attempt));
+      await sleep(backoffDelayMs(attempt), requestInit.signal);
 
       continue;
     }
@@ -92,7 +106,7 @@ export async function fetchWithRetry(
       return response;
     }
     await response.body?.cancel();
-    await sleep(parseRetryDelayMs(response, attempt));
+    await sleep(parseRetryDelayMs(response, attempt), requestInit.signal);
   }
 }
 
@@ -119,6 +133,15 @@ export interface NixPathInfo {
   signatures: string[];
 }
 
+export interface NixBuildTraceInfo {
+  drvPath: string;
+  drvBasename: string;
+  outputName: string;
+  outPath: string;
+  outStoreHash: string;
+  signatures: string[];
+}
+
 interface RawPathInfo {
   path?: string;
   narSize: number;
@@ -126,6 +149,23 @@ interface RawPathInfo {
   ca?: string | null;
   references?: string[];
   signatures?: string[];
+}
+
+interface RawBuildTraceSignature {
+  keyName: string;
+  sig: string;
+}
+
+interface RawBuildTraceEntry {
+  opaquePath?: string;
+  key?: {
+    drvPath: string;
+    outputName: string;
+  };
+  value?: {
+    outPath: string;
+    signatures?: (RawBuildTraceSignature | string)[];
+  };
 }
 
 type AuthMode =
@@ -173,6 +213,83 @@ export function parseNixPathInfoJson(raw: string): NixPathInfo[] {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
+const ensureStorePathPrefix = (pathOrBasename: string): string =>
+  pathOrBasename.startsWith(storePrefix)
+    ? pathOrBasename
+    : `${storePrefix}${pathOrBasename}`;
+
+const hasSkippedSignature = (
+  signatures: readonly string[],
+  skipPrefixes: readonly string[],
+): boolean =>
+  skipPrefixes.length > 0 &&
+  signatures.some((sig) =>
+    skipPrefixes.some((prefix) => sig.startsWith(prefix)),
+  );
+
+const toPlanBuildTrace = (trace: NixBuildTraceInfo): BuildTraceKey => ({
+  drv_path: trace.drvBasename,
+  output_name: trace.outputName,
+});
+
+const toCommitBuildTrace = (
+  trace: NixBuildTraceInfo,
+): CommitBuildTraceEntry => ({
+  drv_path: trace.drvBasename,
+  output_name: trace.outputName,
+  out_path: trace.outPath,
+});
+
+function parseBuildTraceEntries(raw: string): {
+  traces: NixBuildTraceInfo[];
+  opaquePaths: string[];
+} {
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new TypeError("build-trace info JSON must be an array");
+  }
+
+  const traces: NixBuildTraceInfo[] = [];
+  const opaquePaths: string[] = [];
+  for (const entry of parsed as RawBuildTraceEntry[]) {
+    if (entry.opaquePath !== undefined && entry.key === undefined) {
+      opaquePaths.push(ensureStorePathPrefix(entry.opaquePath));
+
+      continue;
+    }
+    if (
+      !entry.key?.drvPath ||
+      !entry.key?.outputName ||
+      !entry.value?.outPath
+    ) {
+      throw new Error("build-trace info item missing `key` or `value` fields");
+    }
+
+    const drvBasename = drvPathBasename(entry.key.drvPath);
+    validateOutputName(entry.key.outputName);
+    const outBasename = storePathBasename(
+      ensureStorePathPrefix(entry.value.outPath),
+    );
+    const signatures = (entry.value.signatures ?? []).map((sig) =>
+      typeof sig === "string" ? sig : `${sig.keyName}:${sig.sig}`,
+    );
+
+    traces.push({
+      drvPath: `${storePrefix}${drvBasename}`,
+      drvBasename,
+      outputName: entry.key.outputName,
+      outPath: `${storePrefix}${outBasename}`,
+      outStoreHash: outBasename.slice(0, 32),
+      signatures,
+    });
+  }
+
+  return { traces, opaquePaths };
+}
+
+export const parseNixBuildTraceInfoJson = (raw: string): NixBuildTraceInfo[] =>
+  parseBuildTraceEntries(raw).traces;
+
 function isDirectStorePath(filePath: string): boolean {
   if (!filePath.startsWith(storePrefix)) {
     return false;
@@ -211,7 +328,46 @@ export function resolveInputPath(input: string): string {
   return fs.realpathSync(current);
 }
 
-async function collectInputPaths(options: PushOptions): Promise<string[]> {
+export type ResolvedPushInput =
+  | { kind: "store-path"; path: string }
+  | { kind: "drv-query"; drvBasename: string; query: string };
+
+export function resolvePushInput(item: string): ResolvedPushInput {
+  const caretIdx = item.lastIndexOf("^");
+  if (caretIdx !== -1 && !fs.existsSync(item)) {
+    const drvPart = item.slice(0, caretIdx);
+    const outputsPart = item.slice(caretIdx + 1);
+    if (outputsPart !== "*") {
+      for (const name of outputsPart.split(",")) {
+        validateOutputName(name);
+      }
+    }
+    const resolvedDrv = resolveInputPath(drvPart);
+
+    return {
+      kind: "drv-query",
+      drvBasename: drvPathBasename(resolvedDrv),
+      query: `${resolvedDrv}^${outputsPart}`,
+    };
+  }
+
+  const resolved = resolveInputPath(item);
+  if (resolved.endsWith(".drv")) {
+    return {
+      kind: "drv-query",
+      drvBasename: drvPathBasename(resolved),
+      query: `${resolved}^*`,
+    };
+  }
+
+  return { kind: "store-path", path: resolved };
+}
+
+async function collectInputs(options: PushOptions): Promise<{
+  storePaths: string[];
+  drvQueries: string[];
+  explicitDrvBasenames: Set<string>;
+}> {
   const raw = [...options.paths];
   if (options.readStdin) {
     const input = await options.readStdin();
@@ -223,7 +379,24 @@ async function collectInputPaths(options: PushOptions): Promise<string[]> {
     }
   }
 
-  return [...new Set(raw.map(resolveInputPath))].sort();
+  const storePaths = new Set<string>();
+  const drvQueries = new Set<string>();
+  const explicitDrvBasenames = new Set<string>();
+  for (const item of raw) {
+    const resolved = resolvePushInput(item);
+    if (resolved.kind === "drv-query") {
+      explicitDrvBasenames.add(resolved.drvBasename);
+      drvQueries.add(resolved.query);
+    } else {
+      storePaths.add(resolved.path);
+    }
+  }
+
+  return {
+    storePaths: [...storePaths].sort(),
+    drvQueries: [...drvQueries].sort(),
+    explicitDrvBasenames,
+  };
 }
 
 function createCachedToken(
@@ -619,22 +792,26 @@ async function mapWithConcurrency<T, R>(
 export function filterReachableFromBuiltOutputs(
   closure: readonly NixPathInfo[],
   rootPaths: ReadonlySet<string>,
+  readDeriver?: (deriver: string) => ParsedDerivationHeader | null,
 ): NixPathInfo[] {
   const byBasename = new Map(
-    closure.map((item) => [item.path.slice(11), item]),
+    closure.map((item) => [item.path.slice(storePrefix.length), item]),
   );
   const keep = new Set<string>();
   const queue: NixPathInfo[] = [];
 
   for (const item of closure) {
-    if (
-      rootPaths.has(item.path) &&
-      item.deriver !== null &&
-      !item.ca?.startsWith("fixed:")
-    ) {
-      keep.add(item.path);
-      queue.push(item);
+    if (!rootPaths.has(item.path) || item.deriver === null) {
+      continue;
     }
+    if (item.ca?.startsWith("fixed:")) {
+      const drv = readDeriver?.(item.deriver) ?? null;
+      if (drv === null || isFixedOutputDerivation(drv)) {
+        continue;
+      }
+    }
+    keep.add(item.path);
+    queue.push(item);
   }
   for (const current of queue) {
     for (const ref of current.references) {
@@ -649,10 +826,44 @@ export function filterReachableFromBuiltOutputs(
   return closure.filter((item) => keep.has(item.path));
 }
 
-async function readPathInfoBatch(
-  paths: readonly string[],
-): Promise<NixPathInfo[]> {
-  const child = spawn("nix", ["path-info", "--json", "--recursive", ...paths], {
+function createMemoizedDeriverReader(): (
+  deriver: string,
+) => ParsedDerivationHeader | null {
+  const cache = new Map<string, ParsedDerivationHeader | null>();
+
+  return (deriver: string): ParsedDerivationHeader | null => {
+    let basename: string;
+    try {
+      basename = drvPathBasename(deriver);
+    } catch {
+      return null;
+    }
+    if (cache.has(basename)) {
+      return cache.get(basename)!;
+    }
+
+    const fullPath = `${storePrefix}${basename}`;
+    let parsed: ParsedDerivationHeader | null = null;
+    if (fs.existsSync(fullPath)) {
+      try {
+        parsed = parseDerivationHeader(fs.readFileSync(fullPath, "utf8"));
+      } catch {
+        parsed = null;
+      }
+    }
+    cache.set(basename, parsed);
+
+    return parsed;
+  };
+}
+
+export async function runBoundedCommand(
+  command: string,
+  args: readonly string[],
+  label: string,
+  maxStdoutBytes: number = maxNixStdoutBytes,
+): Promise<string> {
+  const child = spawn(command, [...args], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -660,73 +871,401 @@ async function readPathInfoBatch(
     stderr = appendBoundedStderr(stderr, chunk);
   });
 
+  let overflowError: Error | null = null;
   const chunks: Buffer[] = [];
+  let stdoutBytes = 0;
   const childDone = new Promise<void>((resolve, reject) => {
     child.on("error", reject);
     child.on("close", (code, exitSignal) => {
+      if (overflowError) {
+        reject(overflowError);
+
+        return;
+      }
       if (code === 0) {
         resolve();
       } else {
         const detail =
           code === null ? `killed by ${exitSignal}` : `exited with ${code}`;
-        reject(new Error(`nix path-info ${detail}: ${stderr.trim()}`));
+        reject(new Error(`${label} ${detail}: ${stderr.trim()}`));
       }
     });
   });
   childDone.catch(() => {});
 
   for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+    stdoutBytes += chunk.byteLength;
+    if (stdoutBytes > maxStdoutBytes) {
+      overflowError = new Error(
+        `${label} stdout exceeded ${maxStdoutBytes} bytes`,
+      );
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+
+      break;
+    }
     chunks.push(chunk);
   }
   await childDone;
 
-  return parseNixPathInfoJson(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks, stdoutBytes).toString("utf8");
+}
+
+const runNixCommand = (args: readonly string[], label: string) =>
+  runBoundedCommand("nix", args, label);
+
+async function queryNixPathInfo(
+  paths: readonly string[],
+  recursive = true,
+): Promise<NixPathInfo[]> {
+  if (paths.length === 0) {
+    return [];
+  }
+
+  // Batch path-info calls to stay under OS ARG_MAX limits on large closures
+  const byPath = new Map<string, NixPathInfo>();
+  for (let i = 0; i < paths.length; i += pathInfoBatchSize) {
+    const stdout = await runNixCommand(
+      [
+        "path-info",
+        "--json",
+        ...(recursive ? ["--recursive"] : []),
+        ...paths.slice(i, i + pathInfoBatchSize),
+      ],
+      "nix path-info",
+    );
+    for (const info of parseNixPathInfoJson(stdout)) {
+      byPath.set(info.path, info);
+    }
+  }
+
+  return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
+async function queryBuildTracesBatch(
+  queries: readonly string[],
+  ignoreErrors: boolean,
+): Promise<{ traces: NixBuildTraceInfo[]; opaquePaths: string[] }> {
+  if (queries.length === 0) {
+    return { traces: [], opaquePaths: [] };
+  }
+
+  const traces: NixBuildTraceInfo[] = [];
+  const opaquePaths: string[] = [];
+  async function appendBatch(batch: readonly string[]) {
+    const stdout = await runNixCommand(
+      [
+        "store",
+        "build-trace",
+        "info",
+        "--extra-experimental-features",
+        "nix-command ca-derivations",
+        "--offline",
+        "--json",
+        ...batch,
+      ],
+      "nix store build-trace info",
+    );
+    const res = parseBuildTraceEntries(stdout);
+    traces.push(...res.traces);
+    opaquePaths.push(...res.opaquePaths);
+  }
+
+  for (let i = 0; i < queries.length; i += buildTraceQueryBatchSize) {
+    const chunk = queries.slice(i, i + buildTraceQueryBatchSize);
+    try {
+      await appendBatch(chunk);
+    } catch (error) {
+      if (!ignoreErrors) {
+        throw error;
+      }
+      if (chunk.length === 1) {
+        continue;
+      }
+      for (const single of chunk) {
+        try {
+          await appendBatch([single]);
+        } catch {
+          // Best-effort discovery skips individual failing derivations
+        }
+      }
+    }
+  }
+
+  return { traces, opaquePaths };
+}
+
+const isCaDerivationOutput = (
+  info: NixPathInfo,
+  drv: ParsedDerivationHeader | null,
+): boolean =>
+  drv !== null &&
+  !isFixedOutputDerivation(drv) &&
+  (hasFloatingCaOutput(drv) || info.ca !== null);
+
+function addAutoDrvQuery(
+  queries: Set<string>,
+  deriver: string,
+  explicitDrvBasenames: ReadonlySet<string>,
+): void {
+  const base = drvPathBasename(deriver);
+  if (!explicitDrvBasenames.has(base)) {
+    queries.add(`${storePrefix}${base}^*`);
+  }
+}
+
+async function discoverCaArtifacts(
+  closure: readonly NixPathInfo[],
+  rawClosure: readonly NixPathInfo[],
+  readDeriver: (deriver: string) => ParsedDerivationHeader | null,
+  explicitDrvBasenames: ReadonlySet<string>,
+): Promise<{
+  effectiveClosure: NixPathInfo[];
+  discoveredTraces: NixBuildTraceInfo[];
+}> {
+  const autoDrvQueries = new Set<string>();
+  let frontier: { item: NixPathInfo; drv: ParsedDerivationHeader }[] = [];
+
+  for (const item of closure) {
+    if (item.deriver === null) {
+      continue;
+    }
+    const drv = readDeriver(item.deriver);
+    if (drv === null) {
+      continue;
+    }
+    if (
+      (hasUnresolvedOutput(drv) || !drv.hasInputDrvs) &&
+      !isFixedOutputDerivation(drv)
+    ) {
+      frontier.push({ item, drv });
+    }
+    if (isCaDerivationOutput(item, drv)) {
+      addAutoDrvQuery(autoDrvQueries, item.deriver, explicitDrvBasenames);
+    }
+  }
+
+  if (autoDrvQueries.size === 0 && frontier.length === 0) {
+    return {
+      effectiveClosure: [...closure],
+      discoveredTraces: [],
+    };
+  }
+
+  const knownInfoByPath = new Map(rawClosure.map((item) => [item.path, item]));
+  const candidateByPath = new Map(closure.map((item) => [item.path, item]));
+  const visitedPaths = new Set<string>();
+  const caDependentPaths = new Set<string>();
+  const inspectedSrcs = new Set<string>();
+  const reverseEdges = new Map<string, Set<string>>();
+
+  function addReverseEdge(src: string, parentPath: string): void {
+    let parents = reverseEdges.get(src);
+    if (!parents) {
+      parents = new Set();
+      reverseEdges.set(src, parents);
+    }
+    parents.add(parentPath);
+  }
+
+  // Back-propagate from CA inputs so intermediate resolved CA/deferred-IA outputs required by Nix 2.35 substitution are uploaded too
+  function markCaDependent(startPath: string): void {
+    const stack = [startPath];
+    while (stack.length > 0) {
+      const currentPath = stack.pop()!;
+      if (caDependentPaths.has(currentPath)) {
+        continue;
+      }
+      caDependentPaths.add(currentPath);
+      const currentInfo = knownInfoByPath.get(currentPath);
+      if (currentInfo?.deriver) {
+        const currentDrv = readDeriver(currentInfo.deriver);
+        if (isCaDerivationOutput(currentInfo, currentDrv)) {
+          addAutoDrvQuery(
+            autoDrvQueries,
+            currentInfo.deriver,
+            explicitDrvBasenames,
+          );
+        }
+      }
+      const parents = reverseEdges.get(currentPath);
+      if (parents) {
+        for (const parentPath of parents) {
+          stack.push(parentPath);
+        }
+      }
+    }
+  }
+
+  while (frontier.length > 0) {
+    const waveSrcs = new Set<string>();
+    for (const { item, drv } of frontier) {
+      if (visitedPaths.has(item.path)) {
+        continue;
+      }
+      visitedPaths.add(item.path);
+
+      if (isCaDerivationOutput(item, drv)) {
+        caDependentPaths.add(item.path);
+        addAutoDrvQuery(autoDrvQueries, item.deriver!, explicitDrvBasenames);
+      }
+      if (drv.hasInputDrvs) {
+        continue;
+      }
+      for (const src of drv.inputSrcs) {
+        if (src.endsWith(".drv")) {
+          continue;
+        }
+        if (caDependentPaths.has(src)) {
+          markCaDependent(item.path);
+
+          continue;
+        }
+        addReverseEdge(src, item.path);
+        waveSrcs.add(src);
+      }
+    }
+
+    const unseenExisting = [...waveSrcs].filter((src) => {
+      if (inspectedSrcs.has(src)) {
+        return false;
+      }
+      inspectedSrcs.add(src);
+
+      return !knownInfoByPath.has(src) && fs.existsSync(src);
+    });
+    if (unseenExisting.length > 0) {
+      // Non-recursive lookup avoids pulling full closures of ordinary IA build tools
+      for (const info of await queryNixPathInfo(unseenExisting, false)) {
+        knownInfoByPath.set(info.path, info);
+      }
+    }
+
+    const nextFrontier: { item: NixPathInfo; drv: ParsedDerivationHeader }[] =
+      [];
+    for (const src of waveSrcs) {
+      const srcInfo = knownInfoByPath.get(src);
+      if (!srcInfo?.deriver) {
+        continue;
+      }
+      const srcDrv = readDeriver(srcInfo.deriver);
+      if (srcDrv === null || isFixedOutputDerivation(srcDrv)) {
+        continue;
+      }
+
+      if (isCaDerivationOutput(srcInfo, srcDrv)) {
+        markCaDependent(srcInfo.path);
+      }
+      if (!srcDrv.hasInputDrvs && !visitedPaths.has(srcInfo.path)) {
+        nextFrontier.push({ item: srcInfo, drv: srcDrv });
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const extraRoots = [...caDependentPaths].filter(
+    (storePath) => !candidateByPath.has(storePath),
+  );
+  if (extraRoots.length > 0) {
+    for (const dep of await queryNixPathInfo(extraRoots)) {
+      candidateByPath.set(dep.path, dep);
+      if (dep.deriver) {
+        const depDrv = readDeriver(dep.deriver);
+        if (isCaDerivationOutput(dep, depDrv)) {
+          addAutoDrvQuery(autoDrvQueries, dep.deriver, explicitDrvBasenames);
+        }
+      }
+    }
+  }
+
+  const { traces } = await queryBuildTracesBatch(
+    [...autoDrvQueries].sort(),
+    true,
+  );
+
+  return {
+    effectiveClosure: [...candidateByPath.values()].sort((a, b) =>
+      a.path.localeCompare(b.path),
+    ),
+    discoveredTraces: traces,
+  };
 }
 
 export async function runPush(options: PushOptions): Promise<void> {
   const log = options.log ?? createLogger();
   const { theme } = log;
   const startedAt = Date.now();
-  const rawPaths = await collectInputPaths(options);
-  if (rawPaths.length === 0) {
+  const inputs = await collectInputs(options);
+  if (inputs.storePaths.length === 0 && inputs.drvQueries.length === 0) {
     log.info("No store paths provided; nothing to push.");
 
     return;
   }
 
-  // Batch path-info calls to stay under OS ARG_MAX limits on large closures
-  const closureByPath = new Map<string, NixPathInfo>();
-  for (let i = 0; i < rawPaths.length; i += pathInfoBatchSize) {
-    for (const item of await readPathInfoBatch(
-      rawPaths.slice(i, i + pathInfoBatchSize),
-    )) {
-      closureByPath.set(item.path, item);
-    }
-  }
-  const rawClosure = [...closureByPath.values()].sort((a, b) =>
-    a.path.localeCompare(b.path),
+  const explicitDrvResult = await queryBuildTracesBatch(
+    inputs.drvQueries,
+    false,
   );
+  // Track resolved derivers from explicit queries so multi-output selections stay scoped
+  for (const trace of explicitDrvResult.traces) {
+    inputs.explicitDrvBasenames.add(trace.drvBasename);
+  }
+  const initialStorePaths = [
+    ...new Set([
+      ...inputs.storePaths,
+      ...explicitDrvResult.traces.map((t) => t.outPath),
+      ...explicitDrvResult.opaquePaths,
+    ]),
+  ].sort();
+
+  if (initialStorePaths.length === 0) {
+    log.info("No realised store paths found; nothing to push.");
+
+    return;
+  }
+
+  const rawClosure = await queryNixPathInfo(initialStorePaths);
+  const readDeriver = createMemoizedDeriverReader();
   const closure = options.excludeUnreferencedFods
-    ? filterReachableFromBuiltOutputs(rawClosure, new Set(rawPaths))
+    ? filterReachableFromBuiltOutputs(
+        rawClosure,
+        new Set(initialStorePaths),
+        readDeriver,
+      )
     : rawClosure;
   const skippedFods = rawClosure.length - closure.length;
 
+  const { effectiveClosure, discoveredTraces } = await discoverCaArtifacts(
+    closure,
+    rawClosure,
+    readDeriver,
+    inputs.explicitDrvBasenames,
+  );
+
+  const traceByKey = new Map<string, NixBuildTraceInfo>();
+  for (const trace of [...explicitDrvResult.traces, ...discoveredTraces]) {
+    traceByKey.set(
+      buildTraceKeyString(trace.drvBasename, trace.outputName),
+      trace,
+    );
+  }
+  const buildTraces = [...traceByKey.values()].filter(
+    (trace) => !hasSkippedSignature(trace.signatures, options.skipSignedBy),
+  );
+
   const candidates =
     options.skipSignedBy.length === 0
-      ? closure
-      : closure.filter(
-          (item) =>
-            !item.signatures.some((sig) =>
-              options.skipSignedBy.some((prefix) => sig.startsWith(prefix)),
-            ),
+      ? effectiveClosure
+      : effectiveClosure.filter(
+          (item) => !hasSkippedSignature(item.signatures, options.skipSignedBy),
         );
-  const skippedUpstream = closure.length - candidates.length;
+  const skippedUpstream = effectiveClosure.length - candidates.length;
   const skipSummary = [
     skippedFods > 0 ? `fod-skipped=${skippedFods}` : "",
     skippedUpstream > 0 ? `upstream-skipped=${skippedUpstream}` : "",
   ].filter(Boolean);
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && buildTraces.length === 0) {
     log.info(
       `Nothing to upload: 0 candidate paths ${theme.muted(`(${[...skipSummary, `closure=${rawClosure.length}`].join(", ")})`)}`,
     );
@@ -739,34 +1278,88 @@ export async function runPush(options: PushOptions): Promise<void> {
 
   let plan!: PlanResponse;
   const missingHashes = new Set<string>();
-  for (let i = 0; i < candidates.length; i += PLAN_BATCH_SIZE) {
-    const slice = candidates.slice(i, i + PLAN_BATCH_SIZE);
+  const missingTraceKeySet = new Set<string>();
+  const totalPlanPages = Math.max(
+    Math.ceil(candidates.length / PLAN_BATCH_SIZE),
+    Math.ceil(buildTraces.length / PLAN_BATCH_SIZE),
+    1,
+  );
+  for (let pageIdx = 0; pageIdx < totalPlanPages; pageIdx += 1) {
+    const offset = pageIdx * PLAN_BATCH_SIZE;
+    const storeSlice = candidates.slice(offset, offset + PLAN_BATCH_SIZE);
+    const traceSlice = buildTraces.slice(offset, offset + PLAN_BATCH_SIZE);
     const pagePlan = await postJson<PlanResponse>(
       `${serverUrl}/api/v1/uploads/plan`,
       auth.getBearer,
       {
         owner: options.owner,
-        store_paths: slice.map((item) => item.path),
+        store_paths: storeSlice.map((item) => item.path),
+        build_traces: traceSlice.map(toPlanBuildTrace),
       } satisfies PlanRequest,
     );
     plan = pagePlan;
     for (const hash of pagePlan.missing) {
       missingHashes.add(hash);
     }
+    if (pagePlan.missing_build_traces) {
+      for (const key of pagePlan.missing_build_traces) {
+        missingTraceKeySet.add(
+          buildTraceKeyString(key.drv_path, key.output_name),
+        );
+      }
+    }
   }
   plan = { ...plan, missing: [...missingHashes] };
+
+  const missingTraces = buildTraces.filter((trace) =>
+    missingTraceKeySet.has(
+      buildTraceKeyString(trace.drvBasename, trace.outputName),
+    ),
+  );
 
   const alreadyCached = candidates.length - plan.missing.length;
   const planMeta = [
     ...skipSummary,
-    `closure=${closure.length}`,
+    `closure=${effectiveClosure.length}`,
+    ...(buildTraces.length > 0 ? [`traces=${buildTraces.length}`] : []),
     `scope=${plan.scope}`,
     `repo=${plan.ghcr_repository}`,
   ];
 
-  if (plan.missing.length === 0) {
+  if (plan.missing.length === 0 && missingTraces.length === 0) {
     log.info(
       `Nothing to upload: ${alreadyCached} already cached ${theme.muted(`(${planMeta.join(", ")})`)}`,
+    );
+
+    return;
+  }
+
+  async function commitTraceOnlyChunks(
+    traces: readonly NixBuildTraceInfo[],
+  ): Promise<number> {
+    let committedCount = 0;
+    for (let i = 0; i < traces.length; i += commitBuildTraceBatchSize) {
+      const traceSlice = traces.slice(i, i + commitBuildTraceBatchSize);
+      const committed = await postJson<CommitResponse>(
+        `${serverUrl}/api/v1/uploads/commit`,
+        auth.getBearer,
+        {
+          owner: options.owner,
+          entries: [],
+          build_traces: traceSlice.map(toCommitBuildTrace),
+        } satisfies CommitRequest,
+      );
+      committedCount += committed.committed_build_traces ?? traceSlice.length;
+    }
+
+    return committedCount;
+  }
+
+  if (plan.missing.length === 0) {
+    const committedTraces = await commitTraceOnlyChunks(missingTraces);
+
+    log.success(
+      `Committed ${theme.bold(String(committedTraces))} build traces ${theme.muted(`(early cutoff, 0 NARs uploaded in ${formatDurationMs(Date.now() - startedAt)})`)} to ${theme.accent(serverUrl)} ${theme.muted(`(scope=${plan.scope}, owner=${plan.owner})`)}`,
     );
 
     return;
@@ -809,10 +1402,23 @@ export async function runPush(options: PushOptions): Promise<void> {
   });
   const batches = groupByDependencyOrder(missingInfos, COMMIT_BATCH_SIZE);
 
+  const batchIndexByHash = new Map<string, number>();
+  for (const [batchIdx, chunk] of batches.entries()) {
+    for (const info of chunk) {
+      batchIndexByHash.set(info.storeHash, batchIdx);
+    }
+  }
+  const traceBatches: NixBuildTraceInfo[][] = batches.map(() => []);
+  for (const trace of missingTraces) {
+    const targetBatch = batchIndexByHash.get(trace.outStoreHash) ?? 0;
+    traceBatches[targetBatch].push(trace);
+  }
+
   let uploadedCount = 0;
   let uploadedBytes = 0;
   let uploadedNarBytes = 0;
   let totalCommitted = 0;
+  let totalCommittedTraces = 0;
 
   for (const [batchIdx, chunk] of batches.entries()) {
     const batchIndex = batchIdx + 1;
@@ -846,25 +1452,42 @@ export async function runPush(options: PushOptions): Promise<void> {
           manifest_digest: uploaded.manifestDigest,
           blob_digest: blobDigest,
           deriver: info.deriver,
+          ca: info.ca,
           references: info.references,
         };
       },
     );
 
+    const batchTraces = traceBatches[batchIdx];
+    const initialTraces = batchTraces.slice(0, commitBuildTraceBatchSize);
+    const overflowTraces = batchTraces.slice(commitBuildTraceBatchSize);
     const committed = await postJson<CommitResponse>(
       `${serverUrl}/api/v1/uploads/commit`,
       auth.getBearer,
-      { owner: options.owner, entries } satisfies CommitRequest,
+      {
+        owner: options.owner,
+        entries,
+        ...(initialTraces.length > 0
+          ? { build_traces: initialTraces.map(toCommitBuildTrace) }
+          : {}),
+      } satisfies CommitRequest,
     );
+    const overflowCommittedTraces = await commitTraceOnlyChunks(overflowTraces);
+    const waveCommittedTraces =
+      (committed.committed_build_traces ?? initialTraces.length) +
+      overflowCommittedTraces;
     totalCommitted += committed.committed;
+    totalCommittedTraces += waveCommittedTraces;
     if (batches.length > 1) {
       uploadEntry.line(
-        `Committed batch ${batchIndex}/${batches.length} (${committed.committed} paths)`,
+        `Committed batch ${batchIndex}/${batches.length} (${committed.committed} paths${batchTraces.length > 0 ? `, ${waveCommittedTraces} traces` : ""})`,
       );
     }
   }
 
+  const tracesSummary =
+    totalCommittedTraces > 0 ? ` and ${totalCommittedTraces} build traces` : "";
   log.success(
-    `Committed ${theme.bold(String(totalCommitted))} store paths ${theme.muted(`(${formatBytes(uploadedBytes)} / ${formatBytes(uploadedNarBytes)} NAR in ${formatDurationMs(Date.now() - startedAt)})`)} to ${theme.accent(serverUrl)} ${theme.muted(`(scope=${plan.scope}, owner=${plan.owner}, repo=${plan.ghcr_repository})`)}`,
+    `Committed ${theme.bold(String(totalCommitted))} store paths${tracesSummary} ${theme.muted(`(${formatBytes(uploadedBytes)} / ${formatBytes(uploadedNarBytes)} NAR in ${formatDurationMs(Date.now() - startedAt)})`)} to ${theme.accent(serverUrl)} ${theme.muted(`(scope=${plan.scope}, owner=${plan.owner}, repo=${plan.ghcr_repository})`)}`,
   );
 }

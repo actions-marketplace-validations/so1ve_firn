@@ -551,6 +551,8 @@
       const totals = {
         pr_paths_removed: 0,
         main_paths_removed: 0,
+        pr_build_traces_removed: 0,
+        main_build_traces_removed: 0,
         blobs_deleted: 0,
         blobs_blocked: 0,
         blobs_skipped: 0,
@@ -570,6 +572,8 @@
         const step = await adminFetch(url, "POST");
         totals.pr_paths_removed += step.pr_paths_removed;
         totals.main_paths_removed += step.main_paths_removed;
+        totals.pr_build_traces_removed += step.pr_build_traces_removed;
+        totals.main_build_traces_removed += step.main_build_traces_removed;
         totals.blobs_deleted += step.blobs_deleted;
         totals.blobs_blocked += step.blobs_blocked;
         totals.blobs_skipped = step.blobs_skipped;
@@ -582,8 +586,10 @@
           step.blobs_deleted > 0 ||
           step.blobs_blocked > 0 ||
           step.pr_paths_removed > 0 ||
-          step.main_paths_removed > 0;
-        const madeProgress = dataChanged || Boolean(step.scan_progressed);
+          step.main_paths_removed > 0 ||
+          step.pr_build_traces_removed > 0 ||
+          step.main_build_traces_removed > 0;
+        const madeProgress = dataChanged || step.scan_progressed === true;
         if (dryRun || step.blobs_skipped === 0 || !madeProgress) {
           break;
         }
@@ -614,9 +620,23 @@
         : hitCap
           ? `GC paused after ${rounds} rounds (more blobs remain)`
           : `GC complete${rounds > 1 ? ` (${rounds} rounds)` : ""}`;
+      const metrics = [
+        `pr_removed=${totals.pr_paths_removed}`,
+        `main_removed=${totals.main_paths_removed}`,
+        ...(totals.pr_build_traces_removed > 0
+          ? [`pr_traces_removed=${totals.pr_build_traces_removed}`]
+          : []),
+        ...(totals.main_build_traces_removed > 0
+          ? [`main_traces_removed=${totals.main_build_traces_removed}`]
+          : []),
+        `blobs_deleted=${totals.blobs_deleted}`,
+        `blocked=${totals.blobs_blocked}`,
+        `skipped=${totals.blobs_skipped}`,
+        `errors=${totals.blob_errors}`,
+      ];
       showNotice(
         "admin-notice",
-        `${prefix}: pr_removed=${totals.pr_paths_removed}, main_removed=${totals.main_paths_removed}, blobs_deleted=${totals.blobs_deleted}, blocked=${totals.blobs_blocked}, skipped=${totals.blobs_skipped}, errors=${totals.blob_errors}${totals.last_error ? ` — ${totals.last_error}` : ""}`,
+        `${prefix}: ${metrics.join(", ")}${totals.last_error ? ` — ${totals.last_error}` : ""}`,
         hitCap || totals.blob_errors > 0 ? "error" : "ok",
       );
       if (!dryRun) {

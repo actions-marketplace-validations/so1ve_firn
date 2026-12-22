@@ -2,13 +2,19 @@ import { errorMessage } from "../shared/format.ts";
 import { unixNow } from "../shared/nix-format.ts";
 import type { GcReport } from "../shared/protocol.ts";
 import type { LoadedConfig, LoadedOwner } from "./config.ts";
-import type { GcScheduleState, SqlDatabase, StorePathKey } from "./db.ts";
+import type {
+  GcScheduleState,
+  ScopedBuildTraceKey,
+  SqlDatabase,
+  StorePathKey,
+} from "./db.ts";
 import {
   cacheBlobVersionIds,
   countUnreferencedBlobs,
   deleteBlobsIfUnreferenced,
   deleteGcPackageCursor,
   evictExpiredPrScopes,
+  evictStaleMainBuildTraces,
   evictStaleMainPaths,
   existingManifestDigests,
   getBlobsEpoch,
@@ -45,7 +51,7 @@ export interface RunGcOptions {
    */
   maintenanceIntervalSeconds?: number;
   onPathsEvicted?: (
-    keys: StorePathKey[],
+    keys: (StorePathKey | ScopedBuildTraceKey)[],
     maxPurges: number,
   ) => void | Promise<void>;
 }
@@ -804,9 +810,10 @@ export async function runGc(
       ? await getGcScheduleState(db)
       : { lastMainLruAt: 0, lastOrphanSweepAt: 0 };
   const runMainLru =
-    dryRun ||
-    maintenanceInterval <= 0 ||
-    now - schedule.lastMainLruAt >= maintenanceInterval;
+    config.gc.mainLruDays > 0 &&
+    (dryRun ||
+      maintenanceInterval <= 0 ||
+      now - schedule.lastMainLruAt >= maintenanceInterval);
   const runOrphanSweep =
     !dryRun &&
     (maintenanceInterval <= 0 ||
@@ -815,6 +822,8 @@ export async function runGc(
   const report: GcReport = {
     pr_paths_removed: 0,
     main_paths_removed: 0,
+    pr_build_traces_removed: 0,
+    main_build_traces_removed: 0,
     blobs_deleted: 0,
     blobs_blocked: 0,
     blobs_skipped: 0,
@@ -834,38 +843,56 @@ export async function runGc(
   const scheduleUpdates: Partial<GcScheduleState> = {};
 
   const onPathsEvicted = dryRun ? undefined : options.onPathsEvicted;
-  const evictedKeys: StorePathKey[] | undefined = onPathsEvicted
+  const evictedPaths: StorePathKey[] | undefined = onPathsEvicted
+    ? []
+    : undefined;
+  const evictedTraces: ScopedBuildTraceKey[] | undefined = onPathsEvicted
     ? []
     : undefined;
 
-  try {
-    report.pr_paths_removed = await evictExpiredPrScopes(
-      db,
-      now - config.gc.prTtlDays * SECONDS_PER_DAY,
-      dryRun,
-      evictedKeys,
-    );
-  } catch (error) {
-    if (dryRun) {
-      throw error;
+  if (config.gc.prTtlDays > 0) {
+    try {
+      const expiredPr = await evictExpiredPrScopes(
+        db,
+        now - config.gc.prTtlDays * SECONDS_PER_DAY,
+        dryRun,
+        evictedPaths,
+        evictedTraces,
+      );
+      report.pr_paths_removed = expiredPr.pathsRemoved;
+      report.pr_build_traces_removed = expiredPr.buildTracesRemoved;
+    } catch (error) {
+      if (dryRun) {
+        throw error;
+      }
+      const detail = errorMessage(error);
+      recordError(state, detail);
+      log.error("expired PR scope eviction failed; continuing GC", {
+        error: detail,
+      });
     }
-    const detail = errorMessage(error);
-    recordError(state, detail);
-    log.error("expired PR scope eviction failed; continuing GC", {
-      error: detail,
-    });
   }
 
   if (runMainLru) {
     try {
-      const lruResult = await evictStaleMainPaths(
+      const mainCutoff = now - config.gc.mainLruDays * SECONDS_PER_DAY;
+      const mainPathsResult = await evictStaleMainPaths(
         db,
-        now - config.gc.mainLruDays * SECONDS_PER_DAY,
+        mainCutoff,
         dryRun,
-        evictedKeys,
+        evictedPaths,
       );
-      report.main_paths_removed = lruResult.removed;
-      if (!dryRun && !lruResult.aborted) {
+      report.main_paths_removed = mainPathsResult.removed;
+      if (!mainPathsResult.aborted) {
+        report.main_build_traces_removed = await evictStaleMainBuildTraces(
+          db,
+          mainCutoff,
+          dryRun,
+          mainPathsResult.removedHashes,
+          evictedTraces,
+        );
+      }
+      if (!dryRun && !mainPathsResult.aborted) {
         scheduleUpdates.lastMainLruAt = now;
       }
     } catch (error) {
@@ -903,13 +930,21 @@ export async function runGc(
     if (Object.keys(scheduleUpdates).length > 0) {
       await recordGcScheduleState(db, scheduleUpdates);
     }
-    if (onPathsEvicted && evictedKeys && evictedKeys.length > 0) {
+    if (
+      onPathsEvicted &&
+      evictedPaths &&
+      evictedTraces &&
+      (evictedPaths.length > 0 || evictedTraces.length > 0)
+    ) {
       const remainingBudget = Math.max(
         0,
         config.gc.maxSubrequests - state.subrequests,
       );
       if (remainingBudget > 0) {
-        await onPathsEvicted(evictedKeys, remainingBudget);
+        await onPathsEvicted(
+          [...evictedPaths, ...evictedTraces],
+          remainingBudget,
+        );
       }
     }
   }

@@ -73,6 +73,8 @@ async function drainGc(
   const report: GcReport = {
     pr_paths_removed: 0,
     main_paths_removed: 0,
+    pr_build_traces_removed: 0,
+    main_build_traces_removed: 0,
     blobs_deleted: 0,
     blobs_blocked: 0,
     blobs_skipped: 0,
@@ -86,6 +88,8 @@ async function drainGc(
     const step = await adminRequest<GcReport>("POST", apiPath);
     report.pr_paths_removed += step.pr_paths_removed;
     report.main_paths_removed += step.main_paths_removed;
+    report.pr_build_traces_removed += step.pr_build_traces_removed;
+    report.main_build_traces_removed += step.main_build_traces_removed;
     report.blobs_deleted += step.blobs_deleted;
     report.blobs_blocked += step.blobs_blocked;
     report.blobs_skipped = step.blobs_skipped;
@@ -99,7 +103,9 @@ async function drainGc(
       step.blobs_blocked > 0 ||
       step.pr_paths_removed > 0 ||
       step.main_paths_removed > 0 ||
-      Boolean(step.scan_progressed);
+      step.pr_build_traces_removed > 0 ||
+      step.main_build_traces_removed > 0 ||
+      step.scan_progressed === true;
     if (dryRun || step.blobs_skipped === 0 || !madeProgress) {
       return { report, rounds, capped: false };
     }
@@ -110,7 +116,7 @@ async function drainGc(
       rounds,
       report.blobs_deleted,
       step.blobs_deleted,
-      Boolean(step.scan_progressed),
+      step.scan_progressed === true,
     );
   }
 }
@@ -376,6 +382,14 @@ const statusCommand = command("status", {
           "Store paths",
           `${theme.bold(theme.success(String(data.main_paths)))} main, ${theme.bold(theme.accent(String(data.pr_paths)))} pr ${theme.muted(`(${data.active_prs} active PRs)`)}`,
         ],
+        ...(data.main_build_traces > 0 || data.pr_build_traces > 0
+          ? [
+              [
+                "Build traces",
+                `${theme.bold(theme.success(String(data.main_build_traces)))} main, ${theme.bold(theme.accent(String(data.pr_build_traces)))} pr`,
+              ] as [string, string],
+            ]
+          : []),
         [
           "Storage",
           `${theme.bold(String(totalBlobs))} blobs (${theme.bold(formatBytes(totalBytes))})${
@@ -706,6 +720,22 @@ const gcCommand = command("gc", {
     const rows: [string, string][] = [
       ["PR paths removed", theme.bold(String(report.pr_paths_removed))],
       ["Main paths removed", theme.bold(String(report.main_paths_removed))],
+      ...(report.pr_build_traces_removed > 0
+        ? [
+            [
+              "PR build traces removed",
+              theme.bold(String(report.pr_build_traces_removed)),
+            ] as [string, string],
+          ]
+        : []),
+      ...(report.main_build_traces_removed > 0
+        ? [
+            [
+              "Main build traces removed",
+              theme.bold(String(report.main_build_traces_removed)),
+            ] as [string, string],
+          ]
+        : []),
       [
         "Blobs deleted",
         styledCount(report.blobs_deleted, theme, (s) =>

@@ -1,4 +1,9 @@
-import { parseRetryAfterMs, readBody, stripTrailingSlash } from "./format.ts";
+import {
+  parseRetryAfterMs,
+  readBody,
+  sleep,
+  stripTrailingSlash,
+} from "./format.ts";
 import { encodeHex } from "./nix-format.ts";
 
 const OCI_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json";
@@ -32,25 +37,6 @@ export type TokenProvider = string | (() => Promise<string>);
 
 const isRedirect = (status: number): boolean => status >= 300 && status < 400;
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(
-      signal.reason ?? new DOMException("Aborted", "AbortError"),
-    );
-  }
-
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 const resolveToken = (token: TokenProvider): Promise<string> | string =>
   typeof token === "function" ? token() : token;
 

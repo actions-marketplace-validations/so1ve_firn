@@ -23,6 +23,8 @@ export interface OverviewData {
   gc: { prTtlDays: number; mainLruDays: number };
   mainPaths: number;
   prPaths: number;
+  mainBuildTraces: number;
+  prBuildTraces: number;
   activePrs: number;
   owners: OwnerStatusSummary[];
   prs: PrScopeSummary[];
@@ -205,41 +207,55 @@ function computeOwnerTotals(owners: readonly OwnerStatusSummary[]) {
   return { totalBlobs, totalBytes, totalUnref, totalBlocked, maxOwnerBytes };
 }
 
-const renderSummaryLine = (
+function renderSummaryLine(
   data: OverviewData,
   totals: ReturnType<typeof computeOwnerTotals>,
-) => html`
-  <div class="summary-line" aria-label="Cache summary">
-    <span>
-      <strong>${data.mainPaths}</strong>
-      main
-    </span>
-    <span>
-      <strong>${data.prPaths}</strong>
-      PR (${data.activePrs} active)
-    </span>
-    <span>
-      <strong>${totals.totalBlobs}</strong>
-      blobs (${formatBytes(totals.totalBytes)})
-    </span>
-    <span>priority ${CACHE_PRIORITY}</span>
-    <span>PR ${data.gc.prTtlDays}d / LRU ${data.gc.mainLruDays}d</span>
-    ${
-      totals.totalUnref > 0
-        ? html`
-            <span>${totals.totalUnref} unreferenced</span>
-          `
-        : ""
-    }
-    ${
-      totals.totalBlocked > 0
-        ? html`
-            <span class="warn-text">${totals.totalBlocked} gc-blocked</span>
-          `
-        : ""
-    }
-  </div>
-`;
+) {
+  const totalTraces = data.mainBuildTraces + data.prBuildTraces;
+
+  return html`
+    <div class="summary-line" aria-label="Cache summary">
+      <span>
+        <strong>${data.mainPaths}</strong>
+        main
+      </span>
+      <span>
+        <strong>${data.prPaths}</strong>
+        PR (${data.activePrs} active)
+      </span>
+      ${
+        totalTraces > 0
+          ? html`
+              <span>
+                <strong>${totalTraces}</strong>
+                traces
+              </span>
+            `
+          : ""
+      }
+      <span>
+        <strong>${totals.totalBlobs}</strong>
+        blobs (${formatBytes(totals.totalBytes)})
+      </span>
+      <span>priority ${CACHE_PRIORITY}</span>
+      <span>PR ${data.gc.prTtlDays}d / LRU ${data.gc.mainLruDays}d</span>
+      ${
+        totals.totalUnref > 0
+          ? html`
+              <span>${totals.totalUnref} unreferenced</span>
+            `
+          : ""
+      }
+      ${
+        totals.totalBlocked > 0
+          ? html`
+              <span class="warn-text">${totals.totalBlocked} gc-blocked</span>
+            `
+          : ""
+      }
+    </div>
+  `;
+}
 
 function renderPrsBody(data: OverviewData) {
   if (data.prs.length === 0) {

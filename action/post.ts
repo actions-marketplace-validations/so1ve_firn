@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { PushHttpError, resolveInputPath, runPush } from "../src/cli/push.ts";
+import { PushHttpError, resolvePushInput, runPush } from "../src/cli/push.ts";
 import {
   errorMessage,
   getInput,
@@ -11,9 +11,9 @@ import {
   removeTempFiles,
 } from "./common.ts";
 
-function existsForPush(storePath: string): boolean {
+function existsForPush(target: string): boolean {
   try {
-    resolveInputPath(storePath);
+    resolvePushInput(target);
 
     return true;
   } catch {

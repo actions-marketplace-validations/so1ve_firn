@@ -13,6 +13,7 @@ import { MAIN_SCOPE } from "../shared/format.ts";
 import {
   SigningKeyPair,
   base64ToBytes,
+  buildTraceFingerprint,
   bytesToBase64,
   encodeHex,
   fingerprint,
@@ -23,9 +24,11 @@ import { OciClient } from "../shared/oci.ts";
 import type {
   AdminStatusResponse,
   CommitRequest,
+  CommitResponse,
   GcReport,
   PlanRequest,
   PlanResponse,
+  PublicKeysResponse,
   StorePathSummary,
 } from "../shared/protocol.ts";
 import { loadConfig } from "./config.ts";
@@ -857,6 +860,7 @@ describe("firn worker", () => {
     await expect(evictStaleMainPaths(db, 300, false)).resolves.toEqual({
       removed: 1,
       aborted: false,
+      removedHashes: [orphanHash],
     });
     await expect(getNarInfo(db, MAIN_SCOPE, depHash)).resolves.not.toBeNull();
     await expect(getNarInfo(db, MAIN_SCOPE, liveHash)).resolves.not.toBeNull();
@@ -3273,5 +3277,994 @@ describe("firn worker", () => {
       (await callWorker(`/pr/so1ve/latchshot/77/${manualPrHash}.narinfo`))
         .status,
     ).toBe(404);
+  });
+
+  const postUploadJson = (
+    path: string,
+    bearer: string,
+    body: unknown,
+    workerEnv: CloudflareWorkerEnv = testEnv,
+  ) =>
+    callWorker(
+      path,
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${bearer}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      },
+      workerEnv,
+    );
+
+  async function verifySignedDoi(
+    res: Response,
+    publicKey: string,
+    drvPath: string,
+    outputName: string,
+    outPath: string,
+  ): Promise<{ body: string; matchesKey: boolean }> {
+    const body = await res.text();
+    const doi = JSON.parse(body) as {
+      outPath: string;
+      signatures: { keyName: string; sig: string }[];
+    };
+
+    expect(doi.signatures).toHaveLength(1);
+
+    const matchesKey = await verifySignature(
+      publicKey,
+      buildTraceFingerprint(drvPath, outputName, outPath),
+      `${doi.signatures[0].keyName}:${doi.signatures[0].sig}`,
+    );
+
+    return { body, matchesKey };
+  }
+
+  it("uploads CA paths and build traces via OIDC, serves signed .doi with PR fallback, and hits edge cache + throttled touch", async () => {
+    const keys = await (
+      await callWorker("/api/v1/public-keys")
+    ).json<PublicKeysResponse>();
+
+    const mainJwt = await issueOidcJwt({});
+    const prJwt = await issueOidcJwt({
+      ref: "refs/pull/77/merge",
+      event_name: "pull_request",
+    });
+
+    const zeroNarHash =
+      "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+    const mainCa = `fixed:r:${zeroNarHash}`;
+    const mainHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const mainStorePath = `/nix/store/${mainHash}-ca-app`;
+    const mainDrv = `${"1".repeat(32)}-ca-app.drv`;
+    const throttledDrv = `${"2".repeat(32)}-throttled.drv`;
+    const prHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const prStorePath = `/nix/store/${prHash}-ca-pr`;
+    const prDrv = `${"3".repeat(32)}-ca-pr.drv`;
+
+    const planRes = await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+      store_paths: [mainStorePath],
+      build_traces: [{ drv_path: mainDrv, output_name: "out" }],
+    } satisfies PlanRequest);
+
+    expect(planRes.status).toBe(200);
+
+    const plan = await planRes.json<PlanResponse>();
+
+    expect(plan.missing).toEqual([mainHash]);
+    expect(plan.missing_build_traces).toEqual([
+      { drv_path: mainDrv, output_name: "out" },
+    ]);
+
+    const payload = encoder.encode("ca-nar-payload");
+    const narDigest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", payload),
+    );
+    const narHash = formatSha256NixBase32(narDigest);
+    const { blobHex, manifestDigest, fileHash } = await seedMockOciArtifact(
+      plan.ghcr_repository,
+      payload,
+    );
+
+    const commitRes = await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+      entries: [
+        {
+          store_path: mainStorePath,
+          nar_hash: narHash,
+          nar_size: payload.length,
+          file_hash: fileHash,
+          file_size: payload.length,
+          manifest_digest: manifestDigest,
+          blob_digest: blobHex,
+          deriver: mainDrv,
+          ca: mainCa,
+          references: [],
+        },
+      ],
+      build_traces: [
+        { drv_path: mainDrv, output_name: "out", out_path: mainStorePath },
+      ],
+    } satisfies CommitRequest);
+
+    expect(commitRes.status).toBe(200);
+    await expect(commitRes.json<CommitResponse>()).resolves.toEqual({
+      owner: "so1ve",
+      scope: "main",
+      committed: 1,
+      committed_build_traces: 1,
+    });
+
+    const narinfoRes = await callWorker(`/${mainHash}.narinfo`);
+
+    expect(narinfoRes.status).toBe(200);
+    await expect(narinfoRes.text()).resolves.toContain(`CA: ${mainCa}\n`);
+
+    // Backdate last_accessed_at before the first .doi fetch so touch runs before edge caching
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE build_traces SET last_accessed_at = 100 WHERE drv_path = ?1 AND output_name = 'out'",
+      [mainDrv],
+    );
+
+    const doiRes = await callWorker(`/build-trace-v2/${mainDrv}/out.doi`);
+
+    expect(doiRes.status).toBe(200);
+    expect(doiRes.headers.get("content-type")).toContain("application/json");
+    expect(doiRes.headers.get("cache-control")).toBe("public, max-age=3600");
+    expect(doiRes.headers.get("x-firn-access")).toBeNull();
+
+    const mainDoi = await verifySignedDoi(
+      doiRes,
+      keys.main_public_key,
+      mainDrv,
+      "out",
+      mainStorePath,
+    );
+
+    expect(mainDoi.matchesKey).toBeTruthy();
+
+    const touchedTrace = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>(
+      "SELECT last_accessed_at FROM build_traces WHERE drv_path = ?1 AND output_name = 'out'",
+      [mainDrv],
+    );
+
+    expect(touchedTrace!.last_accessed_at).toBeGreaterThan(100);
+
+    // Repeat fresh .doi hits must serve from caches.default without querying D1 and strip x-firn-access
+    const originalDb = testEnv.DB;
+    const throwingDb = {
+      prepare() {
+        throw new Error(
+          "D1 should not be queried on build-trace edge cache hit",
+        );
+      },
+      batch() {
+        throw new Error(
+          "D1 should not be queried on build-trace edge cache hit",
+        );
+      },
+      withSession() {
+        return throwingDb;
+      },
+    } as unknown as D1Database;
+    testEnv.DB = throwingDb;
+    try {
+      const cachedDoi = await callWorker(
+        `/build-trace-v2/${mainDrv}/out.doi?bust=1`,
+      );
+
+      expect(cachedDoi.status).toBe(200);
+      expect(cachedDoi.headers.get("x-firn-access")).toBeNull();
+      await expect(cachedDoi.text()).resolves.toBe(mainDoi.body);
+    } finally {
+      testEnv.DB = originalDb;
+    }
+
+    // Stale edge-cached .doi triggers throttled DB touch, keeps expiresAt intact, and strips x-firn-access
+    const doiCacheKey = new Request(
+      `https://cache.so1ve.dev/build-trace-v2/${mainDrv}/out.doi`,
+    );
+    const cachedDoiCopy = await caches.default.match(doiCacheKey);
+    const cachedDoiMeta = cachedDoiCopy?.headers.get("x-firn-access");
+
+    expect(cachedDoiMeta).toMatch(/^\d+:\d+:\d+$/);
+
+    const [idStr, , expStr] = cachedDoiMeta!.split(":");
+    const staleNow = unixNow();
+    const backdatedAccess = staleNow - 600;
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE build_traces SET last_accessed_at = ?1 WHERE id = ?2",
+      [backdatedAccess, Number(idStr)],
+    );
+    await caches.default.put(
+      doiCacheKey,
+      new Response(await cachedDoiCopy!.text(), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=3600",
+          "Age": "1200",
+          "x-firn-access": `${idStr}:${backdatedAccess}:${expStr}`,
+        },
+      }),
+    );
+
+    const staleDoiHit = await callWorker(
+      `/build-trace-v2/${mainDrv}/out.doi`,
+      undefined,
+      { ...testEnv, TOUCH_THROTTLE_SECONDS: "60" },
+    );
+
+    expect(staleDoiHit.status).toBe(200);
+    expect(staleDoiHit.headers.get("x-firn-access")).toBeNull();
+
+    const refreshedTrace = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>("SELECT last_accessed_at FROM build_traces WHERE id = ?1", [
+      Number(idStr),
+    ]);
+
+    expect(refreshedTrace!.last_accessed_at).toBeGreaterThanOrEqual(staleNow);
+
+    const refreshedDoiCopy = await caches.default.match(doiCacheKey);
+    const refreshedMeta = refreshedDoiCopy?.headers.get("x-firn-access");
+
+    expect(refreshedMeta).toMatch(/^\d+:\d+:\d+$/);
+
+    const [refId, refTs, refExp] = refreshedMeta!.split(":");
+
+    expect(refId).toBe(idStr);
+    expect(Number(refTs)).toBeGreaterThanOrEqual(staleNow);
+    expect(refExp).toBe(expStr);
+    expect(Number(refreshedDoiCopy?.headers.get("Age") ?? "0")).toBeLessThan(
+      60,
+    );
+
+    const refreshedMaxAge = /^public, max-age=(\d+)$/.exec(
+      refreshedDoiCopy?.headers.get("Cache-Control") ?? "",
+    );
+
+    expect(Number(refreshedMaxAge?.[1])).toBeGreaterThan(0);
+    expect(Number(refreshedMaxAge?.[1])).toBeLessThanOrEqual(
+      Number(expStr) - staleNow,
+    );
+
+    // 404 misses return Cache-Control: no-store and are not cached in caches.default
+    const missDoiRes = await callWorker(
+      `/build-trace-v2/${throttledDrv}/out.doi`,
+    );
+
+    expect(missDoiRes.status).toBe(404);
+    expect(missDoiRes.headers.get("cache-control")).toBe("no-store");
+
+    const throttledCommit = await postUploadJson(
+      "/api/v1/uploads/commit",
+      mainJwt,
+      {
+        entries: [],
+        build_traces: [
+          {
+            drv_path: throttledDrv,
+            output_name: "out",
+            out_path: mainStorePath,
+          },
+        ],
+      } satisfies CommitRequest,
+    );
+
+    expect(throttledCommit.status).toBe(200);
+
+    const recentTs = unixNow() - 5;
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE build_traces SET last_accessed_at = ?1 WHERE drv_path = ?2 AND output_name = 'out'",
+      [recentTs, throttledDrv],
+    );
+
+    const withinThrottleRes = await callWorker(
+      `/build-trace-v2/${throttledDrv}/out.doi`,
+      undefined,
+      { ...testEnv, TOUCH_THROTTLE_SECONDS: "60" },
+    );
+
+    expect(withinThrottleRes.status).toBe(200);
+
+    const untouchedTrace = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>(
+      "SELECT last_accessed_at FROM build_traces WHERE drv_path = ?1 AND output_name = 'out'",
+      [throttledDrv],
+    );
+
+    expect(untouchedTrace?.last_accessed_at).toBe(recentTs);
+
+    // PR overlay falls back to main while PR-only build traces sign with pr_public_key
+    const fallbackPrRes = await callWorker(
+      `/pr/so1ve/latchshot/77/build-trace-v2/${mainDrv}/out.doi`,
+    );
+
+    expect(fallbackPrRes.status).toBe(200);
+    expect(fallbackPrRes.headers.get("cache-control")).toBe(
+      "public, max-age=300",
+    );
+    expect(fallbackPrRes.headers.get("x-firn-access")).toBeNull();
+    await expect(
+      verifySignedDoi(
+        fallbackPrRes,
+        keys.main_public_key,
+        mainDrv,
+        "out",
+        mainStorePath,
+      ),
+    ).resolves.toMatchObject({ matchesKey: true });
+
+    const prCommitRes = await postUploadJson("/api/v1/uploads/commit", prJwt, {
+      entries: [],
+      build_traces: [
+        { drv_path: prDrv, output_name: "out", out_path: prStorePath },
+      ],
+    } satisfies CommitRequest);
+
+    expect(prCommitRes.status).toBe(200);
+    expect((await callWorker(`/build-trace-v2/${prDrv}/out.doi`)).status).toBe(
+      404,
+    );
+
+    const prOnlyRes = await callWorker(
+      `/pr/so1ve/latchshot/77/build-trace-v2/${prDrv}/out.doi`,
+    );
+
+    expect(prOnlyRes.status).toBe(200);
+    expect(prOnlyRes.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(prOnlyRes.headers.get("x-firn-access")).toBeNull();
+
+    const prOnlyCheck = await verifySignedDoi(
+      prOnlyRes,
+      keys.pr_public_key,
+      prDrv,
+      "out",
+      prStorePath,
+    );
+
+    expect(prOnlyCheck.matchesKey).toBeTruthy();
+
+    const parsedPrDoi = JSON.parse(prOnlyCheck.body) as {
+      signatures: { keyName: string; sig: string }[];
+    };
+
+    await expect(
+      verifySignature(
+        keys.main_public_key,
+        buildTraceFingerprint(prDrv, "out", prStorePath),
+        `${parsedPrDoi.signatures[0].keyName}:${parsedPrDoi.signatures[0].sig}`,
+      ),
+    ).resolves.toBeFalsy();
+
+    const status = await (
+      await callAdmin("/api/v1/admin/status")
+    ).json<AdminStatusResponse>();
+
+    expect(status.main_build_traces).toBe(2);
+    expect(status.pr_build_traces).toBe(1);
+
+    const overview = await (
+      await callWorker("/api/v1/public/overview")
+    ).json<{ summary_html: string }>();
+
+    expect(overview.summary_html).toMatch(/<strong>3<\/strong>\s+traces/);
+  });
+
+  it("supports Early Cutoff metadata-only commits with zero GHCR calls and cleans build traces in GC", async () => {
+    const keys = await (
+      await callWorker("/api/v1/public-keys")
+    ).json<PublicKeysResponse>();
+    const mainJwt = await issueOidcJwt({});
+    const outHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const outPath = `/nix/store/${outHash}-early-cutoff`;
+    const initialDrv = `${"1".repeat(32)}-early-cutoff.drv`;
+    const cutoffDrv = `${"2".repeat(32)}-early-cutoff-rebuilt.drv`;
+
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      outPath,
+      "early-cutoff-nar",
+    );
+
+    const planRes = await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+      store_paths: [outPath],
+      build_traces: [
+        { drv_path: initialDrv, output_name: "out" },
+        { drv_path: cutoffDrv, output_name: "out" },
+      ],
+    } satisfies PlanRequest);
+
+    expect(planRes.status).toBe(200);
+
+    const plan = await planRes.json<PlanResponse>();
+
+    expect(plan.missing).toEqual([]);
+    expect(plan.missing_build_traces).toEqual([
+      { drv_path: initialDrv, output_name: "out" },
+      { drv_path: cutoffDrv, output_name: "out" },
+    ]);
+
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    const ghcrHost = new URL(testEnv.GHCR_REGISTRY_URL!).hostname;
+    const githubApiHost = new URL(testEnv.GITHUB_API_URL!).hostname;
+    let ghcrOrGitHubCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(new Request(input, init).url);
+        if (url.hostname === ghcrHost || url.hostname === githubApiHost) {
+          ghcrOrGitHubCalls += 1;
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const commitRes = await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+      entries: [],
+      build_traces: [
+        { drv_path: cutoffDrv, output_name: "out", out_path: outPath },
+      ],
+    } satisfies CommitRequest);
+
+    expect(commitRes.status).toBe(200);
+    await expect(commitRes.json<CommitResponse>()).resolves.toEqual({
+      owner: "so1ve",
+      scope: "main",
+      committed: 0,
+      committed_build_traces: 1,
+    });
+    expect(ghcrOrGitHubCalls).toBe(0);
+
+    const doiRes = await callWorker(`/build-trace-v2/${cutoffDrv}/out.doi`);
+
+    expect(doiRes.status).toBe(200);
+    await expect(
+      verifySignedDoi(doiRes, keys.main_public_key, cutoffDrv, "out", outPath),
+    ).resolves.toMatchObject({ matchesKey: true });
+
+    // Seed an expired PR trace and a doubly-stale build-only main trace to verify GC trace reporting
+    const prJwt = await issueOidcJwt({
+      ref: "refs/pull/78/merge",
+      event_name: "pull_request",
+    });
+    const prDrv = `${"4".repeat(32)}-pr-expired.drv`;
+    const staleMainDrv = `${"5".repeat(32)}-stale-build-only.drv`;
+    const staleBuildOnlyPath = `/nix/store/${"c".repeat(32)}-build-only`;
+
+    await postUploadJson("/api/v1/uploads/commit", prJwt, {
+      entries: [],
+      build_traces: [
+        { drv_path: prDrv, output_name: "out", out_path: outPath },
+      ],
+    } satisfies CommitRequest);
+    await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+      entries: [],
+      build_traces: [
+        {
+          drv_path: staleMainDrv,
+          output_name: "out",
+          out_path: staleBuildOnlyPath,
+        },
+      ],
+    } satisfies CommitRequest);
+
+    // Warm edge cache for both traces before GC evicts them
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/78/build-trace-v2/${prDrv}/out.doi`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (await callWorker(`/build-trace-v2/${staleMainDrv}/out.doi`)).status,
+    ).toBe(200);
+
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE pr_scopes SET updated_at = 100 WHERE pr_number = 78",
+    );
+    await d1Adapter(testEnv.DB).run(
+      "UPDATE build_traces SET last_accessed_at = 100 WHERE drv_path IN (?1, ?2)",
+      [cutoffDrv, staleMainDrv],
+    );
+
+    const gcRes = await callAdmin("/api/v1/admin/gc", "POST");
+
+    expect(gcRes.status).toBe(200);
+
+    const report = await gcRes.json<GcReport>();
+
+    expect(report.pr_build_traces_removed).toBe(1);
+    expect(report.main_build_traces_removed).toBe(1);
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/78/build-trace-v2/${prDrv}/out.doi`,
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (await callWorker(`/build-trace-v2/${staleMainDrv}/out.doi`)).status,
+    ).toBe(404);
+    expect(
+      (await callWorker(`/build-trace-v2/${cutoffDrv}/out.doi`)).status,
+    ).toBe(200);
+  });
+
+  it("invalidates edge-cached .doi entries on overwrite, PR delete, path delete, and GC, and skips PR TTL and main LRU when disabled", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const mainJwt = await issueOidcJwt({});
+    const hashA = "11111111111111111111111111111111";
+    const pathA = `/nix/store/${hashA}-ca-ow-a`;
+    const hashB = "22222222222222222222222222222222";
+    const pathB = `/nix/store/${hashB}-ca-ow-b`;
+    const overwriteDrv = `${"a".repeat(32)}-ow.drv`;
+    const encodedOut = "out%3F1";
+    const rawOut = "out?1";
+
+    await uploadAndCommit(mainJwt, "so1ve/latchshot-cache", pathA, "ow-a");
+    await uploadAndCommit(mainJwt, "so1ve/latchshot-cache", pathB, "ow-b");
+
+    const deletedKeys: string[] = [];
+    const origDelete = caches.default.delete.bind(caches.default);
+    const deleteSpy = vi
+      .spyOn(caches.default, "delete")
+      .mockImplementation((req) => {
+        deletedKeys.push(req instanceof Request ? req.url : String(req));
+
+        return origDelete(req);
+      });
+    try {
+      // 1. Overwrite invalidates canonical edge-cached .doi (with ? escaped as %3F)
+      expect(
+        (
+          await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+            entries: [],
+            build_traces: [
+              { drv_path: overwriteDrv, output_name: rawOut, out_path: pathA },
+            ],
+          } satisfies CommitRequest)
+        ).status,
+      ).toBe(200);
+
+      expect(deletedKeys).toEqual([]);
+
+      const initialDoi = await callWorker(
+        `/build-trace-v2/${overwriteDrv}/${encodedOut}.doi`,
+      );
+
+      expect(initialDoi.status).toBe(200);
+      await expect(
+        initialDoi.json<{ outPath: string }>(),
+      ).resolves.toMatchObject({ outPath: `${hashA}-ca-ow-a` });
+
+      expect(
+        (
+          await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+            entries: [],
+            build_traces: [
+              { drv_path: overwriteDrv, output_name: rawOut, out_path: pathB },
+            ],
+          } satisfies CommitRequest)
+        ).status,
+      ).toBe(200);
+
+      expect(deletedKeys).toEqual([
+        `https://cache.so1ve.dev/build-trace-v2/${overwriteDrv}/${encodedOut}.doi`,
+      ]);
+
+      const overwrittenDoi = await callWorker(
+        `/build-trace-v2/${overwriteDrv}/${encodedOut}.doi`,
+      );
+
+      expect(overwrittenDoi.status).toBe(200);
+      await expect(
+        overwrittenDoi.json<{ outPath: string }>(),
+      ).resolves.toMatchObject({ outPath: `${hashB}-ca-ow-b` });
+
+      // 2. Path delete returns path-only removed count and invalidates .doi
+      deletedKeys.length = 0;
+      const delPathRes = await callAdmin(
+        `/api/v1/admin/paths?hash=${hashB}`,
+        "DELETE",
+      );
+
+      expect(delPathRes.status).toBe(200);
+      await expect(delPathRes.json()).resolves.toEqual({ removed: 1 });
+      expect(deletedKeys).toContain(
+        `https://cache.so1ve.dev/build-trace-v2/${overwriteDrv}/${encodedOut}.doi`,
+      );
+      expect(
+        (await callWorker(`/build-trace-v2/${overwriteDrv}/${encodedOut}.doi`))
+          .status,
+      ).toBe(404);
+
+      const buildOnlyDrv = `${"b".repeat(32)}-bo.drv`;
+      const buildOnlyPath = `/nix/store/${"3".repeat(32)}-build-only-del`;
+      await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+        entries: [],
+        build_traces: [
+          {
+            drv_path: buildOnlyDrv,
+            output_name: "out",
+            out_path: buildOnlyPath,
+          },
+        ],
+      } satisfies CommitRequest);
+
+      expect(
+        (await callWorker(`/build-trace-v2/${buildOnlyDrv}/out.doi`)).status,
+      ).toBe(200);
+
+      deletedKeys.length = 0;
+      const delBuildOnlyRes = await callAdmin(
+        "/api/v1/admin/paths?q=build-only-del",
+        "DELETE",
+      );
+
+      expect(delBuildOnlyRes.status).toBe(200);
+      await expect(delBuildOnlyRes.json()).resolves.toEqual({ removed: 0 });
+      expect(deletedKeys).toEqual([
+        `https://cache.so1ve.dev/build-trace-v2/${buildOnlyDrv}/out.doi`,
+      ]);
+      expect(
+        (await callWorker(`/build-trace-v2/${buildOnlyDrv}/out.doi`)).status,
+      ).toBe(404);
+
+      // 3. PR webhook close and admin PR delete invalidate PR .doi while keeping path-only removed count
+      const pr81Jwt = await issueOidcJwt({
+        ref: "refs/pull/81/merge",
+        event_name: "pull_request",
+      });
+      const pr81Hash = "44444444444444444444444444444444";
+      const pr81Path = `/nix/store/${pr81Hash}-pr81`;
+      const pr81Drv = `${"c".repeat(32)}-pr81.drv`;
+      await uploadAndCommit(pr81Jwt, "so1ve/latchshot-cache", pr81Path, "pr81");
+      await postUploadJson("/api/v1/uploads/commit", pr81Jwt, {
+        entries: [],
+        build_traces: [
+          { drv_path: pr81Drv, output_name: "out", out_path: pr81Path },
+        ],
+      } satisfies CommitRequest);
+
+      expect(
+        (
+          await callWorker(
+            `/pr/so1ve/latchshot/81/build-trace-v2/${pr81Drv}/out.doi`,
+          )
+        ).status,
+      ).toBe(200);
+
+      deletedKeys.length = 0;
+      const whBody = JSON.stringify({
+        action: "closed",
+        repository: { name: "latchshot", owner: { id: 58_381_667 } },
+        pull_request: { number: 81 },
+      });
+      const whRes = await callWorker(
+        new Request("https://alt.cache.local/api/v1/webhooks/github", {
+          method: "POST",
+          headers: {
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": await signWebhook("whsec_test", whBody),
+          },
+          body: whBody,
+        }),
+      );
+
+      expect(whRes.status).toBe(204);
+      expect(deletedKeys).toContain(
+        `https://cache.so1ve.dev/pr/so1ve/latchshot/81/build-trace-v2/${pr81Drv}/out.doi`,
+      );
+      expect(
+        (
+          await callWorker(
+            `/pr/so1ve/latchshot/81/build-trace-v2/${pr81Drv}/out.doi`,
+          )
+        ).status,
+      ).toBe(404);
+
+      const pr82Jwt = await issueOidcJwt({
+        ref: "refs/pull/82/merge",
+        event_name: "pull_request",
+      });
+      const pr82Hash = "55555555555555555555555555555555";
+      const pr82Path = `/nix/store/${pr82Hash}-pr82`;
+      const pr82Drv = `${"d".repeat(32)}-pr82.drv`;
+      await uploadAndCommit(pr82Jwt, "so1ve/latchshot-cache", pr82Path, "pr82");
+      await postUploadJson("/api/v1/uploads/commit", pr82Jwt, {
+        entries: [],
+        build_traces: [
+          { drv_path: pr82Drv, output_name: "out", out_path: pr82Path },
+        ],
+      } satisfies CommitRequest);
+
+      expect(
+        (
+          await callWorker(
+            `/pr/so1ve/latchshot/82/build-trace-v2/${pr82Drv}/out.doi`,
+          )
+        ).status,
+      ).toBe(200);
+
+      deletedKeys.length = 0;
+      const delPrRes = await callAdmin(
+        "/api/v1/admin/prs/so1ve/latchshot/82",
+        "DELETE",
+      );
+
+      expect(delPrRes.status).toBe(200);
+      await expect(delPrRes.json()).resolves.toEqual({
+        owner: "so1ve",
+        repo: "latchshot",
+        pr_number: 82,
+        removed: 1,
+      });
+      expect(deletedKeys).toContain(
+        `https://cache.so1ve.dev/pr/so1ve/latchshot/82/build-trace-v2/${pr82Drv}/out.doi`,
+      );
+      expect(
+        (
+          await callWorker(
+            `/pr/so1ve/latchshot/82/build-trace-v2/${pr82Drv}/out.doi`,
+          )
+        ).status,
+      ).toBe(404);
+    } finally {
+      deleteSpy.mockRestore();
+    }
+
+    // 4. prTtlDays <= 0 and mainLruDays <= 0 skip PR TTL and main LRU eviction
+    const skipPrJwt = await issueOidcJwt({
+      ref: "refs/pull/83/merge",
+      event_name: "pull_request",
+    });
+    const skipPrHash = "77777777777777777777777777777777";
+    const skipPrPath = `/nix/store/${skipPrHash}-skip-pr`;
+    const skipPrDrv = `${"9".repeat(32)}-skip-pr.drv`;
+    const staleMainStoreHash = "88888888888888888888888888888888";
+    const staleMainStorePath = `/nix/store/${staleMainStoreHash}-skip-main-path`;
+    const staleMainDrv = `${"f".repeat(32)}-skip-lru.drv`;
+    const staleMainPath = `/nix/store/${"6".repeat(32)}-skip-lru`;
+
+    await uploadAndCommit(
+      skipPrJwt,
+      "so1ve/latchshot-cache",
+      skipPrPath,
+      "skip-pr",
+    );
+
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", skipPrJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: skipPrDrv, output_name: "out", out_path: skipPrPath },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      staleMainStorePath,
+      "skip-main-path",
+    );
+
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [],
+          build_traces: [
+            {
+              drv_path: staleMainDrv,
+              output_name: "out",
+              out_path: staleMainPath,
+            },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+
+    await db.run("UPDATE pr_scopes SET updated_at = 100 WHERE pr_number = 83");
+    await db.run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
+      [staleMainStoreHash],
+    );
+    await db.run(
+      "UPDATE build_traces SET last_accessed_at = 100 WHERE drv_path = ?1",
+      [staleMainDrv],
+    );
+
+    const loaded = await loadConfig(testEnv);
+    const skipReport = await runGc(
+      db,
+      { ...loaded, gc: { ...loaded.gc, prTtlDays: 0, mainLruDays: 0 } },
+      false,
+    );
+
+    expect(skipReport.pr_paths_removed).toBe(0);
+    expect(skipReport.pr_build_traces_removed).toBe(0);
+    expect(skipReport.main_paths_removed).toBe(0);
+    expect(skipReport.main_build_traces_removed).toBe(0);
+    expect(
+      (await callWorker(`/pr/so1ve/latchshot/83/${skipPrHash}.narinfo`)).status,
+    ).toBe(200);
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/83/build-trace-v2/${skipPrDrv}/out.doi`,
+        )
+      ).status,
+    ).toBe(200);
+    expect((await callWorker(`/${staleMainStoreHash}.narinfo`)).status).toBe(
+      200,
+    );
+    expect(
+      (await callWorker(`/build-trace-v2/${staleMainDrv}/out.doi`)).status,
+    ).toBe(200);
+  });
+
+  it("shadows main build traces in PR overlays, validates malformed inputs, escapes '?' in drvPath, and purges dangling main traces on GC", async () => {
+    const keys = await (
+      await callWorker("/api/v1/public-keys")
+    ).json<{
+      main_public_key: string;
+      pr_public_key: string;
+    }>();
+    const mainJwt = await issueOidcJwt({
+      ref: "refs/heads/main",
+      event_name: "push",
+    });
+    const prJwt = await issueOidcJwt({
+      ref: "refs/pull/88/merge",
+      event_name: "pull_request",
+    });
+
+    // Legacy client omitting build_traces receives responses without build_trace fields
+    const legacyHash = "1".repeat(32);
+    const legacyPlan = await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+      store_paths: [`/nix/store/${legacyHash}-legacy`],
+    } satisfies PlanRequest);
+
+    expect(legacyPlan.status).toBe(200);
+    await expect(legacyPlan.json<PlanResponse>()).resolves.not.toHaveProperty(
+      "missing_build_traces",
+    );
+
+    const legacyCommit = await postUploadJson(
+      "/api/v1/uploads/commit",
+      mainJwt,
+      { entries: [] } satisfies CommitRequest,
+    );
+
+    expect(legacyCommit.status).toBe(200);
+    await expect(
+      legacyCommit.json<CommitResponse>(),
+    ).resolves.not.toHaveProperty("committed_build_traces");
+
+    // Malformed build_traces and ca values return 400
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+          store_paths: [],
+          build_traces: [{ drv_path: "not-a-drv", output_name: "out" }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [],
+          build_traces: "bad",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [
+            {
+              store_path: `/nix/store/${legacyHash}-bad-ca`,
+              nar_hash:
+                "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+              nar_size: 1,
+              file_hash:
+                "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+              file_size: 1,
+              manifest_digest: `sha256:${"a".repeat(64)}`,
+              blob_digest: "b".repeat(64),
+              ca: "floating:sha256:invalid",
+              references: [],
+            },
+          ],
+        })
+      ).status,
+    ).toBe(400);
+
+    // PR overlay shadows main build trace for the same (drvPath, outputName) without mutating main
+    const sharedDrv = `${"2".repeat(32)}-shadow?drv.drv`;
+    const mainOutHash = "3".repeat(32);
+    const mainOut = `/nix/store/${mainOutHash}-main-out`;
+    const prOut = `/nix/store/${"4".repeat(32)}-pr-out`;
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      mainOut,
+      "main-shadow-nar",
+    );
+
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: sharedDrv, output_name: "out", out_path: mainOut },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", prJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: sharedDrv, output_name: "out", out_path: prOut },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+
+    const encodedDrv = sharedDrv.replaceAll("?", "%3F");
+    const mainDoi = await callWorker(`/build-trace-v2/${encodedDrv}/out.doi`);
+    const prDoi = await callWorker(
+      `/pr/so1ve/latchshot/88/build-trace-v2/${encodedDrv}/out.doi`,
+    );
+
+    expect(mainDoi.status).toBe(200);
+    expect(prDoi.status).toBe(200);
+    await expect(
+      verifySignedDoi(mainDoi, keys.main_public_key, sharedDrv, "out", mainOut),
+    ).resolves.toMatchObject({ matchesKey: true });
+    await expect(
+      verifySignedDoi(prDoi, keys.pr_public_key, sharedDrv, "out", prOut),
+    ).resolves.toMatchObject({ matchesKey: true });
+
+    // When main LRU evicts mainOut, its recently-accessed main build trace is also purged so no dangling .doi remains
+    const db = d1Adapter(env.DB!);
+    await db.run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE scope = 'main' AND store_hash = ?1",
+      [mainOutHash],
+    );
+    const gcRes = await callWorker("/api/v1/admin/gc", {
+      method: "POST",
+      headers: { Authorization: "Bearer admin-secret-token" },
+    });
+
+    expect(gcRes.status).toBe(200);
+
+    const gcReport = await gcRes.json<GcReport>();
+
+    expect(gcReport.main_paths_removed).toBe(1);
+    expect(gcReport.main_build_traces_removed).toBe(1);
+    expect(
+      (await callWorker(`/build-trace-v2/${encodedDrv}/out.doi`)).status,
+    ).toBe(404);
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/88/build-trace-v2/${encodedDrv}/out.doi`,
+        )
+      ).status,
+    ).toBe(200);
   });
 });

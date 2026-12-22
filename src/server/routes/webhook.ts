@@ -74,12 +74,12 @@ export async function handleWebhook(
         repoName,
         prNumber,
       );
-      invalidateNarInfoCache(c, removed);
+      invalidateNarInfoCache(c, [...removed.paths, ...removed.buildTraces]);
       log.info("cleaned PR overlay on pull_request closed webhook", {
         owner: owner.name,
         repo: repoName,
         pr: prNumber,
-        removed: removed.length,
+        removed: removed.paths.length,
       });
     }
   }

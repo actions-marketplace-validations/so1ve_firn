@@ -130,3 +130,25 @@ export function splitStorePath(storePath: string): {
     ? { hash: base.slice(0, 32), name: base.slice(33) }
     : { hash: "", name: base };
 }
+
+const abortReason = (signal: AbortSignal): unknown =>
+  signal.reason ?? new DOMException("Aborted", "AbortError");
+
+export function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortReason(signal!));
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}

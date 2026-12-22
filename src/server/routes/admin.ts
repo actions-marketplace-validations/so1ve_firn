@@ -57,6 +57,8 @@ export async function handleAdminStatus(
     pr_public_key: config.prKey.publicString(),
     main_paths: cache.mainPaths,
     pr_paths: cache.prPaths,
+    main_build_traces: cache.mainBuildTraces,
+    pr_build_traces: cache.prBuildTraces,
     active_prs: cache.activePrs,
     owners,
   } satisfies AdminStatusResponse);
@@ -89,9 +91,9 @@ export async function handleAdminDeletePaths(
     storeHash: hash,
     query,
   });
-  invalidateNarInfoCache(c, removed);
+  invalidateNarInfoCache(c, [...removed.paths, ...removed.buildTraces]);
 
-  return c.json({ removed: removed.length });
+  return c.json({ removed: removed.paths.length });
 }
 
 export const handleAdminListPrs = async (
@@ -104,9 +106,14 @@ export async function handleAdminDeletePr(
 ): Promise<Response> {
   const { owner, repo, prNumber } = parsePrParams(c, 400);
   const removed = await deletePrScope(c.get("db"), owner, repo, prNumber);
-  invalidateNarInfoCache(c, removed);
+  invalidateNarInfoCache(c, [...removed.paths, ...removed.buildTraces]);
 
-  return c.json({ owner, repo, pr_number: prNumber, removed: removed.length });
+  return c.json({
+    owner,
+    repo,
+    pr_number: prNumber,
+    removed: removed.paths.length,
+  });
 }
 
 export async function handleAdminGc(

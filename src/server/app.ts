@@ -16,9 +16,11 @@ import {
   requireAdmin,
 } from "./routes/admin.ts";
 import {
+  handleMainBuildTrace,
   handleMainCacheInfo,
   handleMainNar,
   handleMainNarInfo,
+  handlePrBuildTrace,
   handlePrCacheInfo,
   handlePrNar,
   handlePrNarInfo,
@@ -167,9 +169,14 @@ export function createApp<E extends object = object>(
 
   app.get("/pr/:owner/:repo/:number/nix-cache-info", handlePrCacheInfo);
   app.get("/pr/:owner/:repo/:number/nar/:file", handlePrNar);
+  app.get(
+    "/pr/:owner/:repo/:number/build-trace-v2/:drv/:output",
+    handlePrBuildTrace,
+  );
   app.get("/pr/:owner/:repo/:number/:narinfo", handlePrNarInfo);
 
   app.get("/nar/:file", handleMainNar);
+  app.get("/build-trace-v2/:drv/:output", handleMainBuildTrace);
   app.get("/:narinfo", handleMainNarInfo);
 
   app.onError((error, c) => {

@@ -1,6 +1,16 @@
+export interface BuildTraceKey {
+  drv_path: string;
+  output_name: string;
+}
+
+export interface CommitBuildTraceEntry extends BuildTraceKey {
+  out_path: string;
+}
+
 export interface PlanRequest {
   owner?: string;
   store_paths: string[];
+  build_traces?: BuildTraceKey[];
 }
 
 export interface PlanResponse {
@@ -10,6 +20,7 @@ export interface PlanResponse {
   ghcr_repository: string;
   ghcr_token?: string;
   missing: string[];
+  missing_build_traces?: BuildTraceKey[];
 }
 
 export interface CommitEntry {
@@ -21,18 +32,21 @@ export interface CommitEntry {
   manifest_digest: string;
   blob_digest: string;
   deriver?: string | null;
+  ca?: string | null;
   references: string[];
 }
 
 export interface CommitRequest {
   owner?: string;
   entries: CommitEntry[];
+  build_traces?: CommitBuildTraceEntry[];
 }
 
 export interface CommitResponse {
   owner: string;
   scope: string;
   committed: number;
+  committed_build_traces?: number;
 }
 
 export interface PublicKeysResponse {
@@ -66,6 +80,8 @@ export interface AdminStatusResponse {
   pr_public_key: string;
   main_paths: number;
   pr_paths: number;
+  main_build_traces: number;
+  pr_build_traces: number;
   active_prs: number;
   owners: OwnerStatusSummary[];
 }
@@ -89,6 +105,8 @@ export interface PrScopeSummary {
 export interface GcReport {
   pr_paths_removed: number;
   main_paths_removed: number;
+  pr_build_traces_removed: number;
+  main_build_traces_removed: number;
   blobs_deleted: number;
   blobs_blocked: number;
   blobs_skipped: number;
